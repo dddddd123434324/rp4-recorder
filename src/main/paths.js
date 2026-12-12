@@ -4,6 +4,7 @@ const { app } = require('electron/main');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { execFile } = require('node:child_process');
 
 // Historically every path was hardcoded under D:\RP4, which meant the app could not
 // start at all on a machine without a writable D: drive. We now resolve real OS paths
@@ -200,6 +201,35 @@ function isInside(root, target) {
 }
 
 /**
+ * Whether the current user owns a file. D:\RP4 sits on a volume where other local users
+ * can often create folders, so its settings and recordings folder are adopted only when
+ * this user owns them. Any failure to tell counts as "not owned": losing a one-time
+ * settings import is cheap, saving recordings where someone else can read them is not.
+ * On Windows this asks PowerShell for the file's owner and the current identity; the
+ * path travels in an environment variable so it is never parsed as script.
+ */
+async function isOwnedByCurrentUser(target, { platform = process.platform, run = execFile } = {}) {
+  if (platform === 'win32') {
+    const script = '$o = (Get-Acl -LiteralPath $env:RP4_OWNER_CHECK_PATH).Owner; '
+      + '$i = [System.Security.Principal.WindowsIdentity]::GetCurrent(); '
+      + "if ($o -and ($o -eq $i.Name -or $o -eq $i.User.Value)) { 'owned' } else { 'other' }";
+    return new Promise((resolve) => {
+      run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+        windowsHide: true,
+        timeout: 10000,
+        env: { ...process.env, RP4_OWNER_CHECK_PATH: target }
+      }, (error, stdout) => resolve(!error && String(stdout || '').trim() === 'owned'));
+    });
+  }
+  try {
+    const stats = await fs.stat(target);
+    return typeof process.getuid === 'function' && stats.uid === process.getuid();
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Copies a legacy D:\RP4 settings file into the real userData location the first time
  * the new build runs, so an existing install keeps its hotkeys, presets and folder.
  */
@@ -215,6 +245,9 @@ async function migrateLegacySettings() {
     const stats = await fs.stat(LEGACY_CONFIG_FILE);
     if (!stats.isFile() || stats.size > 1024 * 1024) {
       return { migrated: false, reason: 'invalid-legacy' };
+    }
+    if (!(await isOwnedByCurrentUser(LEGACY_CONFIG_FILE))) {
+      return { migrated: false, reason: 'not-owned' };
     }
     const legacy = JSON.parse(await fs.readFile(LEGACY_CONFIG_FILE, 'utf8'));
     if (!legacy || typeof legacy !== 'object' || Array.isArray(legacy)) {
@@ -258,7 +291,9 @@ async function resolveRecordingsDir(configuredDir) {
   }
   // A recordings folder alone is not proof of an RP4 installation. Requiring the
   // legacy settings file prevents a fresh install from adopting an unrelated D:\RP4.
-  if (await hasLegacyInstall()) {
+  if (await hasLegacyInstall()
+    && await isOwnedByCurrentUser(LEGACY_CONFIG_FILE)
+    && await isOwnedByCurrentUser(LEGACY_RECORDINGS_DIR)) {
     candidates.push(LEGACY_RECORDINGS_DIR);
   }
   candidates.push(defaultRecordingsDir());
@@ -330,6 +365,7 @@ module.exports = {
   ensureOwnedTempDir,
   ensureSafeChildDirectory,
   hasLegacyInstall,
+  isOwnedByCurrentUser,
   isPlausibleRecordingsDir,
   normalizeRecordingsDir,
   isInside,
