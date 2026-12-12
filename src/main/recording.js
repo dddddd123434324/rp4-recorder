@@ -990,6 +990,13 @@ class RecordingManager {
     // the long-running recording/FFmpeg work remains asynchronous.
     this.fileMutationChain = Promise.resolve();
     this.startupRecoveryPromise = null;
+    // While the startup recovery holds the file-mutation gate, a new recording may start
+    // beside it: the startup sweep only touches temp files older than
+    // STARTUP_RECOVERY_MIN_AGE_MS and skips active session paths, so a fresh staging file
+    // is never a candidate. The recovery waits for these reservations before it releases
+    // the gate, so everything queued after it still runs strictly in order.
+    this.startupRecoveryActive = false;
+    this.recoveryBypassChain = Promise.resolve();
     this.moveFile = move;
     this.maxSessionQueuedBytes = Math.max(1, Number(maxSessionQueuedBytes) || MAX_SESSION_QUEUED_BYTES);
   }
@@ -1046,6 +1053,19 @@ class RecordingManager {
     return result;
   }
 
+  /**
+   * Reserve a new recording. During the startup recovery the reservation runs beside the
+   * sweep instead of waiting minutes for a large recovery to finish (see constructor).
+   * The flag check and the enqueue happen synchronously so the recovery cannot release
+   * the gate between them.
+   */
+  runStartReservation(task) {
+    if (!this.startupRecoveryActive) return this.runFileMutation(task);
+    const result = this.recoveryBypassChain.then(task, task);
+    this.recoveryBypassChain = result.catch(() => {});
+    return result;
+  }
+
   sessionTempPaths(session) {
     if (!session) return [];
     return [
@@ -1087,12 +1107,18 @@ class RecordingManager {
   async recoverAtStartup() {
     if (this.startupRecoveryPromise) return this.startupRecoveryPromise;
     this.startupRecoveryPromise = this.runFileMutation(async () => {
-      const sweep = await this.sweepTempDir({
-        maxAgeMs: STARTUP_RECOVERY_MIN_AGE_MS,
-        _exclusive: true
-      });
-      const reconciliation = await this.reconcileRecordingsDir({ _exclusive: true });
-      return { sweep, reconciliation };
+      this.startupRecoveryActive = true;
+      try {
+        const sweep = await this.sweepTempDir({
+          maxAgeMs: STARTUP_RECOVERY_MIN_AGE_MS,
+          _exclusive: true
+        });
+        const reconciliation = await this.reconcileRecordingsDir({ _exclusive: true });
+        return { sweep, reconciliation };
+      } finally {
+        this.startupRecoveryActive = false;
+        await this.recoveryBypassChain.catch(() => {});
+      }
     });
     return this.startupRecoveryPromise;
   }
@@ -1932,7 +1958,7 @@ class RecordingManager {
     }
     if (webContentsId != null) this.startingWebContentsIds.add(webContentsId);
     try {
-      return await this.runFileMutation(() => this.startReserved(meta, { webContentsId }));
+      return await this.runStartReservation(() => this.startReserved(meta, { webContentsId }));
     } finally {
       if (webContentsId != null) this.startingWebContentsIds.delete(webContentsId);
     }
@@ -2029,7 +2055,7 @@ class RecordingManager {
     }
     if (webContentsId != null) this.startingWebContentsIds.add(webContentsId);
     try {
-      return await this.runFileMutation(() => this.startLosslessReserved(meta, { webContentsId }));
+      return await this.runStartReservation(() => this.startLosslessReserved(meta, { webContentsId }));
     } finally {
       if (webContentsId != null) this.startingWebContentsIds.delete(webContentsId);
     }
