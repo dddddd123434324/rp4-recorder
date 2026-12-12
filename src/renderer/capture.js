@@ -60,14 +60,52 @@
    * Chooses the recorder type for a requested output format and reports how the file will
    * be finished so the UI can be honest about it.
    */
-  function pickRecorderMime(format) {
+  // H.264 levels as [level_idc, max macroblocks per second, max frame size in macroblocks].
+  const H264_LEVELS = [
+    [0x1E, 40500, 1620], [0x1F, 108000, 3600], [0x20, 216000, 5120],
+    [0x28, 245760, 8192], [0x2A, 522240, 8704], [0x32, 589824, 22080],
+    [0x33, 983040, 36864], [0x34, 2073600, 36864], [0x3C, 4177920, 139264],
+    [0x3D, 8355840, 139264], [0x3E, 16711680, 139264]
+  ];
+
+  /** Lowest H.264 level that allows this frame size and rate, or 0 when unknown. */
+  function h264LevelFor({ width, height, fps } = {}) {
+    const w = Number(width);
+    const h = Number(height);
+    const rate = Number(fps);
+    if (!(w > 0 && h > 0 && rate > 0)) return 0;
+    const frameMbs = Math.ceil(w / 16) * Math.ceil(h / 16);
+    const mbps = frameMbs * rate;
+    const level = H264_LEVELS.find(([, maxMbps, maxFs]) => frameMbs <= maxFs && mbps <= maxMbps);
+    return level ? level[0] : 0;
+  }
+
+  /**
+   * MP4 candidates for one output size. The fixed avc1.640028 string is level 4.0, which
+   * is below what 1080p60, 1440p60 or 1080p120 need; an encoder may then fall back to
+   * software or produce an out-of-spec stream. Ask for the computed level first, then let
+   * the browser choose ("avc1"), and keep the old fixed strings only as a last resort.
+   */
+  function mp4Candidates(output) {
+    const level = h264LevelFor(output);
+    if (!level) return MP4_DIRECT;
+    const hex = level.toString(16).toUpperCase().padStart(2, '0');
+    const computed = ['6400', '4D00', '4200'].map((profile) => (
+      `video/mp4;codecs=avc1.${profile}${hex},mp4a.40.2`
+    ));
+    const generic = MP4_DIRECT.filter((type) => !/avc1\.[0-9A-F]{6}/i.test(type));
+    const fixed = level <= 0x28 ? MP4_DIRECT.filter((type) => /avc1\.[0-9A-F]{6}/i.test(type)) : [];
+    return [...new Set([...computed, ...fixed, ...generic])];
+  }
+
+  function pickRecorderMime(format, output = null) {
     if (format === 'webm') {
       const mimeType = firstSupported(WEBM_DIRECT);
       if (!mimeType) return null;
       return { mimeType, ...describeMime(mimeType), finish: 'direct' };
     }
 
-    const direct = firstSupported(MP4_DIRECT);
+    const direct = firstSupported(mp4Candidates(output || {}));
     if (direct) {
       return { mimeType: direct, ...describeMime(direct), finish: 'direct' };
     }

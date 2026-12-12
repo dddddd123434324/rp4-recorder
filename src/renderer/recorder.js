@@ -583,7 +583,7 @@
     };
     const codec = profile.lossless
       ? { mimeType: null, container: 'avi', codec: 'rawvideo', finish: 'direct' }
-      : RP4.capture.pickRecorderMime(profile.format);
+      : RP4.capture.pickRecorderMime(profile.format, profile);
     if (startGate.cancelled || startGate.stopping
       || !RP4.lifecycle.isCurrent(operationId, 'starting-recording')) {
       if (state.startingRecording === startGate) state.startingRecording = null;

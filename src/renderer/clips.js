@@ -322,7 +322,7 @@
       sourceName: RP4.app.getSourceTitle(state.selectedSource),
       areaSelection: { ...state.areaSelection }
     };
-    const codec = RP4.capture.pickRecorderMime(profile.format);
+    const codec = RP4.capture.pickRecorderMime(profile.format, profile);
     if (!codec) {
       RP4.lifecycle.finish(operationId);
       RP4.app.updateClipUi();
