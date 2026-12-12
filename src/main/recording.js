@@ -7,6 +7,7 @@ const crypto = require('node:crypto');
 
 const ffmpeg = require('./ffmpeg');
 const paths = require('./paths');
+const { retryTransient } = require('./fs-retry');
 
 const RECORDING_EXTENSIONS = /\.(webm|mp4|mkv|avi)$/i;
 const INDEX_FILE_NAME = 'recordings-index.json';
@@ -478,7 +479,7 @@ async function writeJsonAtomic(filePath, value) {
     await handle.sync();
     await handle.close();
     handle = null;
-    await fs.rename(temporary, filePath);
+    await retryTransient(() => fs.rename(temporary, filePath));
   } finally {
     await handle?.close().catch(() => {});
     await fs.rm(temporary, { force: true }).catch(() => {});
@@ -532,8 +533,11 @@ async function commitFileNoClobber(from, target, { onCopyPrepared } = {}) {
     await fs.link(from, target);
     committedByHardLink = true;
   } catch (error) {
-    if (error?.code === 'EEXIST') throw error;
-    if (!['EXDEV', 'EPERM', 'EOPNOTSUPP', 'ENOTSUP'].includes(error?.code)) throw error;
+    // EEXIST is a real no-clobber conflict and ENOENT a missing source or directory.
+    // Every other failure (EXDEV, EPERM, ENOTSUP, and the codes FAT32/exFAT or network
+    // shares map CreateHardLinkW failures to, such as EINVAL, EISDIR or ENOSYS) is
+    // treated as "no hard-link support" and gets the exclusive-copy fallback.
+    if (error?.code === 'EEXIST' || error?.code === 'ENOENT') throw error;
 
     const source = await statFile(from);
     if (!source?.isFile()) throw error;
@@ -558,17 +562,25 @@ async function commitFileNoClobber(from, target, { onCopyPrepared } = {}) {
     // already-committed staging content instead of publishing a duplicate take.
     await onCopyPrepared?.(sourceContentIdentity);
     await fs.copyFile(from, target, fsConstants.COPYFILE_EXCL);
-    // `copyFile` completion alone is not a durability boundary on every network/removable
-    // filesystem. Flush the newly created target before allowing the staging source to go.
-    const copiedHandle = await fs.open(target, 'r+');
+    // The exclusive copy created `target`, so from here on it is ours. Remove it when a
+    // later step fails instead of leaving a truncated file under the final name, which
+    // recovery would then skip with EEXIST and publish a second copy beside.
     try {
-      await copiedHandle.sync();
-    } finally {
-      await copiedHandle.close().catch(() => {});
-    }
-    if (!(await fileMatchesContentIdentity(target, sourceContentIdentity))
-      || !(await fileMatchesContentIdentity(from, sourceContentIdentity))) {
-      throw codedError('STAGING_FILE_CHANGED', '임시 파일이 복사 중 변경되어 결과를 확인할 수 없습니다.');
+      // `copyFile` completion alone is not a durability boundary on every network or
+      // removable filesystem. Flush the new target before allowing the staging source to go.
+      const copiedHandle = await fs.open(target, 'r+');
+      try {
+        await copiedHandle.sync();
+      } finally {
+        await copiedHandle.close().catch(() => {});
+      }
+      if (!(await fileMatchesContentIdentity(target, sourceContentIdentity))
+        || !(await fileMatchesContentIdentity(from, sourceContentIdentity))) {
+        throw codedError('STAGING_FILE_CHANGED', '임시 파일이 복사 중 변경되어 결과를 확인할 수 없습니다.');
+      }
+    } catch (copyError) {
+      await retryTransient(() => fs.rm(target, { force: true })).catch(() => {});
+      throw copyError;
     }
   }
   if (committedByHardLink && !(await fileMatchesIdentity(target, sourceIdentity))) {
@@ -580,7 +592,7 @@ async function commitFileNoClobber(from, target, { onCopyPrepared } = {}) {
   // hard-link/copy completed. The committed target remains valid either way.
   let sourceRemoved = !(await statFile(from));
   if (!sourceRemoved && await fileMatchesIdentity(from, sourceIdentity)) {
-    await fs.rm(from, { force: true }).catch(() => {});
+    await retryTransient(() => fs.rm(from, { force: true })).catch(() => {});
     sourceRemoved = !(await statFile(from));
   }
   return {
@@ -595,7 +607,7 @@ async function commitStagedFileToUnique(from, dir, baseName, extension) {
   for (let attempt = 0; attempt < 500; attempt += 1) {
     const target = numberedPath(dir, baseName, extension, attempt);
     try {
-      return (await commitFileNoClobber(from, target)).target;
+      return await moveFile(from, target);
     } catch (error) {
       if (error?.code !== 'EEXIST') throw error;
     }
@@ -613,9 +625,25 @@ async function recordingStagingPath(recordingsDir, extension) {
   return path.join(tempDir, `rp4-${crypto.randomUUID()}.part.${extension}`);
 }
 
-/** Moves only when the destination did not appear concurrently. */
+/**
+ * Moves only when the destination did not appear concurrently. A move whose source
+ * could not be removed (a player or scanner holds it open without delete sharing) is
+ * rolled back and reported, instead of silently turning into a copy that leaves both
+ * names behind.
+ */
 async function moveFile(from, to) {
-  return (await commitFileNoClobber(from, to)).target;
+  const result = await commitFileNoClobber(from, to);
+  if (result.sourceRemoved) return result.target;
+  // A different file now at the source path means our file did move.
+  if (!(await fileMatchesIdentity(from, result.sourceIdentity))) return result.target;
+  const targetIsOurs = result.sourceContentIdentity
+    ? await fileMatchesContentIdentity(to, result.sourceContentIdentity)
+    : await fileMatchesIdentity(to, result.sourceIdentity);
+  if (targetIsOurs) await retryTransient(() => fs.rm(to, { force: true })).catch(() => {});
+  throw codedError(
+    'SOURCE_NOT_REMOVED',
+    '다른 프로그램이 원본 파일을 사용 중이라 이동하지 못했습니다.'
+  );
 }
 
 function isDirectChildPath(parent, candidate) {
@@ -839,7 +867,7 @@ async function writeAtomicScreenshot(dir, format, buffer) {
     await handle.sync();
     await handle.close();
     handle = null;
-    await fs.rename(temporary, filePath);
+    await retryTransient(() => fs.rename(temporary, filePath));
     return filePath;
   } catch (error) {
     await handle?.close().catch(() => {});
@@ -1511,8 +1539,13 @@ class RecordingManager {
         }
       }
 
-      await fs.rm(fullPath, { force: true });
-      removed += 1;
+      try {
+        await retryTransient(() => fs.rm(fullPath, { force: true }));
+        removed += 1;
+      } catch (error) {
+        // A locked leftover must not stop the app from starting.
+        failed.push({ filePath: fullPath, error: error?.message || String(error) });
+      }
     }
 
     for (const entry of entries) {
@@ -1743,7 +1776,12 @@ class RecordingManager {
       }
       if (!existing.length) continue;
       const quarantine = path.join(tempDir, 'recovery-quarantine');
-      await fs.mkdir(quarantine, { recursive: true });
+      try {
+        await fs.mkdir(quarantine, { recursive: true });
+      } catch (error) {
+        failed.push({ filePath: quarantine, error: error?.message || String(error) });
+        continue;
+      }
       for (const candidate of existing) {
         const target = path.join(quarantine, path.basename(candidate));
         await this.moveFile(candidate, target).catch((error) => {
@@ -2685,6 +2723,9 @@ class RecordingManager {
     if (!session || session.handleClosed) return;
     session.handleClosed = true;
     try {
+      // One flush per recording (not per chunk): the file is committed and indexed as
+      // complete right after this, so it must not survive a power loss as zero-filled data.
+      await session.handle.sync().catch(() => {});
       await session.handle.close();
     } catch (error) {
       const message = `녹화 파일을 닫는 중 오류가 발생했습니다. ${error?.message || error}`;
@@ -3424,7 +3465,7 @@ class RecordingManager {
             && buffer[0] === 0xff && buffer[1] === 0xd8
             && buffer[buffer.length - 2] === 0xff && buffer[buffer.length - 1] === 0xd9;
           if (!generatedValid) throw new Error('생성된 영상 썸네일이 올바르지 않습니다.');
-          await fs.rename(temporary, output);
+          await retryTransient(() => fs.rename(temporary, output));
         } finally {
           await fs.rm(temporary, { force: true }).catch(() => {});
         }
@@ -3673,6 +3714,7 @@ module.exports = {
   writeAtomicScreenshot,
   toBoundedBuffer,
   pruneThumbnailCache,
+  retryTransient,
   createLosslessTimeline,
   placeLosslessFrame,
   planLosslessTimeline,
