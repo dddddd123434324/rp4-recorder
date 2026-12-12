@@ -84,6 +84,21 @@ function isBackgroundJob(jobId) {
   return typeof jobId === 'string' && BACKGROUND_JOB_PREFIXES.some((prefix) => jobId.startsWith(prefix));
 }
 
+// Media in the recordings folder can be any file a user drops there. Inputs may only
+// read local files or the stdin pipe, never fetch a URL that a crafted playlist names.
+const INPUT_PROTOCOL_WHITELIST = 'file,pipe';
+
+function withInputProtocolWhitelist(args) {
+  const result = [];
+  for (let index = 0; index < args.length; index += 1) {
+    if (args[index] === '-i' && result[result.length - 2] !== '-protocol_whitelist') {
+      result.push('-protocol_whitelist', INPUT_PROTOCOL_WHITELIST);
+    }
+    result.push(args[index]);
+  }
+  return result;
+}
+
 function lowerProcessPriority(pid) {
   if (!pid) return;
   try {
@@ -148,7 +163,10 @@ function run(args, {
     return Promise.reject(error);
   }
   // Errors only: info-level stderr used to fill the 8 KB tail kept for error messages.
-  const fullArgs = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-nostats', '-progress', 'pipe:1', ...args];
+  const fullArgs = [
+    '-hide_banner', '-loglevel', 'error', '-nostdin', '-nostats', '-progress', 'pipe:1',
+    ...withInputProtocolWhitelist(args)
+  ];
   const effectiveTimeoutMs = resolveTimeoutMs(totalDurationMs, timeoutMs, inputBytes);
 
   return new Promise((resolve, reject) => {
@@ -669,6 +687,7 @@ async function transcodeToMp4(inputPath, outputPath, options = {}) {
 }
 
 module.exports = {
+  withInputProtocolWhitelist,
   resolveExecutable,
   DEFAULT_CANCEL_TIMEOUT_MS,
   MIN_JOB_TIMEOUT_MS,

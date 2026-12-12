@@ -220,7 +220,12 @@ async function migrateLegacySettings() {
     if (!legacy || typeof legacy !== 'object' || Array.isArray(legacy)) {
       return { migrated: false, reason: 'invalid-legacy' };
     }
-    if (typeof legacy.recordingsDir === 'string' && isNetworkPath(legacy.recordingsDir)) {
+    // Keep only an ordinary local folder (a drive letter path). Network shares, device
+    // paths such as \\?\ and relative paths are dropped, and the default folder is used.
+    if (legacy.recordingsDir !== undefined
+      && (typeof legacy.recordingsDir !== 'string'
+        || isNetworkPath(legacy.recordingsDir)
+        || !/^[A-Za-z]:[\\/]/.test(legacy.recordingsDir))) {
       delete legacy.recordingsDir;
     }
     await fs.mkdir(configDir(), { recursive: true });

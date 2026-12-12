@@ -56,8 +56,18 @@ function rectIntersection(a, b) {
  * Maps an absolute desktop rectangle onto one display. Cross-monitor selections are
  * rejected instead of silently discarding the portion outside the largest intersection.
  */
-function normalizeDesktopArea(rect) {
-  if (!rect || rect.width < MIN_SELECTION_PX || rect.height < MIN_SELECTION_PX) return null;
+function normalizeDesktopArea(input) {
+  // The rectangle comes from a renderer. Keep only four finite numbers so extra or
+  // non-numeric properties never travel further into the main process.
+  if (!input || typeof input !== 'object') return null;
+  const rect = {
+    x: Number(input.x),
+    y: Number(input.y),
+    width: Number(input.width),
+    height: Number(input.height)
+  };
+  if (!Object.values(rect).every(Number.isFinite)) return null;
+  if (rect.width < MIN_SELECTION_PX || rect.height < MIN_SELECTION_PX) return null;
 
   const { displays } = getDisplayPayload();
   const display = displays.find((item) => (
