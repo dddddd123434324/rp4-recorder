@@ -259,6 +259,29 @@
   }
 
   /**
+   * Where a crop lands on the fixed output. Normal recordings scale to fit and centre.
+   * Lossless recordings never resample: the crop is drawn 1:1 from the top-left, cut off
+   * or padded with black if the window has been resized since recording started.
+   */
+  function drawGeometry(crop, output, preserveScale) {
+    if (preserveScale) {
+      const width = Math.max(1, Math.min(crop.width, output.width));
+      const height = Math.max(1, Math.min(crop.height, output.height));
+      return {
+        sx: crop.x, sy: crop.y, sw: width, sh: height,
+        dx: 0, dy: 0, dw: width, dh: height
+      };
+    }
+    const scale = Math.min(output.width / crop.width, output.height / crop.height);
+    const dw = Math.max(1, Math.round(crop.width * scale));
+    const dh = Math.max(1, Math.round(crop.height * scale));
+    return {
+      sx: crop.x, sy: crop.y, sw: crop.width, sh: crop.height,
+      dx: Math.round((output.width - dw) / 2), dy: Math.round((output.height - dh) / 2), dw, dh
+    };
+  }
+
+  /**
    * Crops (and if needed scales) a video track.
    *
    * Uses MediaStreamTrackProcessor so the work is driven by arriving frames rather than by
@@ -269,7 +292,7 @@
    * The output size is fixed for the lifetime of the track: changing resolution mid-stream
    * would force the H.264 encoder to re-initialise.
    */
-  function createProcessedTrack(videoTrack, { getCrop, output, onFailure = null }) {
+  function createProcessedTrack(videoTrack, { getCrop, output, preserveScale = false, onFailure = null }) {
     const processor = new window.MediaStreamTrackProcessor({ track: videoTrack });
     const generator = new window.MediaStreamTrackGenerator({ kind: 'video' });
 
@@ -323,21 +346,12 @@
             }));
           } else {
             const ctx = ensureCanvas();
-            const scale = Math.min(output.width / crop.width, output.height / crop.height);
-            const drawWidth = Math.max(1, Math.round(crop.width * scale));
-            const drawHeight = Math.max(1, Math.round(crop.height * scale));
-            const offsetX = Math.round((output.width - drawWidth) / 2);
-            const offsetY = Math.round((output.height - drawHeight) / 2);
-
-            if (drawWidth !== output.width || drawHeight !== output.height) {
+            const g = drawGeometry(crop, output, preserveScale);
+            if (g.dw !== output.width || g.dh !== output.height) {
               ctx.fillStyle = '#000';
               ctx.fillRect(0, 0, output.width, output.height);
             }
-            ctx.drawImage(
-              frame,
-              crop.x, crop.y, crop.width, crop.height,
-              offsetX, offsetY, drawWidth, drawHeight
-            );
+            ctx.drawImage(frame, g.sx, g.sy, g.sw, g.sh, g.dx, g.dy, g.dw, g.dh);
             controller.enqueue(new window.VideoFrame(canvas, {
               timestamp: frame.timestamp,
               duration: frame.duration ?? undefined
@@ -386,6 +400,7 @@
     getCrop,
     output,
     fps,
+    preserveScale = false,
     onFailure = null
   }) {
     const video = document.createElement('video');
@@ -427,21 +442,12 @@
       if (video.readyState >= 2 && video.videoWidth && video.videoHeight) {
         try {
           const crop = getCrop(video.videoWidth, video.videoHeight);
-        const scale = Math.min(output.width / crop.width, output.height / crop.height);
-        const drawWidth = Math.max(1, Math.round(crop.width * scale));
-        const drawHeight = Math.max(1, Math.round(crop.height * scale));
-        const offsetX = Math.round((output.width - drawWidth) / 2);
-        const offsetY = Math.round((output.height - drawHeight) / 2);
-
-        if (drawWidth !== output.width || drawHeight !== output.height) {
-          context.fillStyle = '#000';
-          context.fillRect(0, 0, output.width, output.height);
-        }
-          context.drawImage(
-          video,
-          crop.x, crop.y, crop.width, crop.height,
-          offsetX, offsetY, drawWidth, drawHeight
-          );
+          const g = drawGeometry(crop, output, preserveScale);
+          if (g.dw !== output.width || g.dh !== output.height) {
+            context.fillStyle = '#000';
+            context.fillRect(0, 0, output.width, output.height);
+          }
+          context.drawImage(video, g.sx, g.sy, g.sw, g.sh, g.dx, g.dy, g.dw, g.dh);
           consecutiveFailures = 0;
           firstFailureAt = 0;
         } catch (error) {
@@ -546,10 +552,18 @@
       let output = { width: util.makeEven(frameWidth), height: util.makeEven(frameHeight) };
       let cropPoller = null;
 
-      if (wantsAreaCrop || wantsWindowCrop) {
+      // A lossless frame must match the even output size exactly. A full screen with an
+      // odd width or height goes through the crop path with a whole-frame crop, which
+      // drops the last column/row without resampling (zero-copy where supported).
+      const oddLosslessFrame = Boolean(profile.lossless)
+        && (output.width !== frameWidth || output.height !== frameHeight);
+
+      if (wantsAreaCrop || wantsWindowCrop || oddLosslessFrame) {
         let getCrop;
 
-        if (wantsAreaCrop) {
+        if (!wantsAreaCrop && !wantsWindowCrop) {
+          getCrop = (width, height) => alignRect({ x: 0, y: 0, width, height }, width, height);
+        } else if (wantsAreaCrop) {
           getCrop = (width, height) => areaCropFor(width, height, areaSelection);
         } else {
           const initialCrop = await window.rp4.getWindowClientCrop(source.id);
@@ -567,12 +581,14 @@
           ? createProcessedTrack(videoTrack, {
               getCrop,
               output,
+              preserveScale: Boolean(profile.lossless),
               onFailure: onVideoProcessingFailure
             })
           : await createCanvasCroppedTrack(videoTrack, {
               getCrop,
               output,
               fps: profile.fps,
+              preserveScale: Boolean(profile.lossless),
               onFailure: onVideoProcessingFailure
             });
         disposers.push(() => videoOut.stop?.());
