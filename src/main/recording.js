@@ -7,6 +7,7 @@ const crypto = require('node:crypto');
 
 const ffmpeg = require('./ffmpeg');
 const paths = require('./paths');
+const { retryTransient } = require('./fs-retry');
 
 const RECORDING_EXTENSIONS = /\.(webm|mp4|mkv|avi)$/i;
 const INDEX_FILE_NAME = 'recordings-index.json';
@@ -30,6 +31,8 @@ const MIN_LOSSLESS_FREE_BYTES_TO_START = 2 * 1024 * 1024 * 1024;
 // The renderer deliberately drops frames when this budget is exhausted.
 const MAX_LOSSLESS_FRAME_BYTES = 192 * 1024 * 1024;
 const MAX_LOSSLESS_IN_FLIGHT_BYTES = 192 * 1024 * 1024;
+// Mirrors the renderer's cap on unacknowledged lossless PCM audio.
+const MAX_LOSSLESS_AUDIO_QUEUE_BYTES = 8 * 1024 * 1024;
 const MAX_RECORDING_DURATION_MS = 24 * 60 * 60 * 1000;
 const VERIFICATION_CONCURRENCY = 1;
 const VERIFICATION_SHUTDOWN_TIMEOUT_MS = 5000;
@@ -264,6 +267,94 @@ async function statFile(filePath) {
   }
 }
 
+/*
+ * Lossless frame timeline.
+ *
+ * Frames reach the raw file only when the disk keeps up, so a slow stretch leaves a gap in
+ * capture time. Muxing every stored frame at one average rate spread those gaps across
+ * the whole file and pulled the picture away from the audio. Instead each frame is placed
+ * on the nominal-fps grid by its capture timestamp, and a frame that is followed by a gap
+ * is repeated at mux time to fill it. Only exceptions are stored (frame index -> number
+ * of grid slots it fills, 0 for a frame that landed in an already-filled slot).
+ */
+function createLosslessTimeline() {
+  return { frames: 0, nextSlot: 0, repeats: new Map(), valid: true };
+}
+
+function placeLosslessFrame(timeline, { fps, firstTimestampUs, timestampUs }) {
+  if (!timeline) return;
+  const index = timeline.frames;
+  timeline.frames += 1;
+  if (!timeline.valid) return;
+  if (timestampUs == null || firstTimestampUs == null || !(fps > 0)) {
+    timeline.valid = false;
+    return;
+  }
+  let slot = index === 0 ? 0 : Math.round((timestampUs - firstTimestampUs) * fps / 1e6);
+  if (slot < timeline.nextSlot - 1) {
+    timeline.repeats.set(index, 0);
+    return;
+  }
+  // Absorb one slot of timestamp jitter instead of dropping the frame.
+  slot = Math.max(slot, timeline.nextSlot);
+  if (slot > timeline.nextSlot && index > 0) {
+    const previous = index - 1;
+    const filled = timeline.repeats.has(previous) ? timeline.repeats.get(previous) : 1;
+    timeline.repeats.set(previous, filled + slot - timeline.nextSlot);
+  }
+  timeline.nextSlot = slot + 1;
+}
+
+/**
+ * Returns how to mux a lossless session on the nominal grid, or null to keep the legacy
+ * average-rate mux (recovered sessions, missing timestamps, implausible timelines).
+ */
+function planLosslessTimeline(timeline, { frameCount, fps, durationMs }) {
+  if (!timeline?.valid || !(fps > 0) || frameCount < 1 || timeline.frames !== frameCount) {
+    return null;
+  }
+  const targetSlots = Math.max(1, Math.round(durationMs * fps / 1000));
+  if (timeline.nextSlot > targetSlots * 1.1 + fps) return null;
+  // Hold the last picture when more than a second of frames is missing at the end, so
+  // the audio for that stretch is not cut by -shortest.
+  const shortfall = targetSlots - timeline.nextSlot;
+  const tailRepeats = shortfall > fps ? shortfall : 0;
+  return {
+    totalSlots: timeline.nextSlot + tailRepeats,
+    tailRepeats,
+    repeats: timeline.repeats,
+    needsFeed: tailRepeats > 0 || timeline.repeats.size > 0
+  };
+}
+
+async function readExactly(handle, buffer, position) {
+  let offset = 0;
+  while (offset < buffer.length) {
+    const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, position + offset);
+    if (!bytesRead) throw new Error('무압축 원본 프레임 파일이 예상보다 짧습니다.');
+    offset += bytesRead;
+  }
+}
+
+/** Streams the raw frames to FFmpeg, repeating or skipping them as the plan says. */
+async function feedLosslessFrames(stream, { rawPath, frameBytes, frameCount, plan }) {
+  const handle = await fs.open(rawPath, 'r');
+  try {
+    const buffer = Buffer.allocUnsafe(frameBytes);
+    for (let index = 0; index < frameCount; index += 1) {
+      let count = plan.repeats.has(index) ? plan.repeats.get(index) : 1;
+      if (index === frameCount - 1) count += plan.tailRepeats;
+      if (count <= 0) continue;
+      await readExactly(handle, buffer, index * frameBytes);
+      for (let repeat = 0; repeat < count; repeat += 1) {
+        await ffmpeg.writeToStream(stream, buffer);
+      }
+    }
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
 function boundedDurationMs(value, fallback = 0) {
   const preferred = Number(value);
   const fallbackValue = Number(fallback);
@@ -388,7 +479,7 @@ async function writeJsonAtomic(filePath, value) {
     await handle.sync();
     await handle.close();
     handle = null;
-    await fs.rename(temporary, filePath);
+    await retryTransient(() => fs.rename(temporary, filePath));
   } finally {
     await handle?.close().catch(() => {});
     await fs.rm(temporary, { force: true }).catch(() => {});
@@ -442,8 +533,11 @@ async function commitFileNoClobber(from, target, { onCopyPrepared } = {}) {
     await fs.link(from, target);
     committedByHardLink = true;
   } catch (error) {
-    if (error?.code === 'EEXIST') throw error;
-    if (!['EXDEV', 'EPERM', 'EOPNOTSUPP', 'ENOTSUP'].includes(error?.code)) throw error;
+    // EEXIST is a real no-clobber conflict and ENOENT a missing source or directory.
+    // Every other failure (EXDEV, EPERM, ENOTSUP, and the codes FAT32/exFAT or network
+    // shares map CreateHardLinkW failures to, such as EINVAL, EISDIR or ENOSYS) is
+    // treated as "no hard-link support" and gets the exclusive-copy fallback.
+    if (error?.code === 'EEXIST' || error?.code === 'ENOENT') throw error;
 
     const source = await statFile(from);
     if (!source?.isFile()) throw error;
@@ -468,17 +562,25 @@ async function commitFileNoClobber(from, target, { onCopyPrepared } = {}) {
     // already-committed staging content instead of publishing a duplicate take.
     await onCopyPrepared?.(sourceContentIdentity);
     await fs.copyFile(from, target, fsConstants.COPYFILE_EXCL);
-    // `copyFile` completion alone is not a durability boundary on every network/removable
-    // filesystem. Flush the newly created target before allowing the staging source to go.
-    const copiedHandle = await fs.open(target, 'r+');
+    // The exclusive copy created `target`, so from here on it is ours. Remove it when a
+    // later step fails instead of leaving a truncated file under the final name, which
+    // recovery would then skip with EEXIST and publish a second copy beside.
     try {
-      await copiedHandle.sync();
-    } finally {
-      await copiedHandle.close().catch(() => {});
-    }
-    if (!(await fileMatchesContentIdentity(target, sourceContentIdentity))
-      || !(await fileMatchesContentIdentity(from, sourceContentIdentity))) {
-      throw codedError('STAGING_FILE_CHANGED', '임시 파일이 복사 중 변경되어 결과를 확인할 수 없습니다.');
+      // `copyFile` completion alone is not a durability boundary on every network or
+      // removable filesystem. Flush the new target before allowing the staging source to go.
+      const copiedHandle = await fs.open(target, 'r+');
+      try {
+        await copiedHandle.sync();
+      } finally {
+        await copiedHandle.close().catch(() => {});
+      }
+      if (!(await fileMatchesContentIdentity(target, sourceContentIdentity))
+        || !(await fileMatchesContentIdentity(from, sourceContentIdentity))) {
+        throw codedError('STAGING_FILE_CHANGED', '임시 파일이 복사 중 변경되어 결과를 확인할 수 없습니다.');
+      }
+    } catch (copyError) {
+      await retryTransient(() => fs.rm(target, { force: true })).catch(() => {});
+      throw copyError;
     }
   }
   if (committedByHardLink && !(await fileMatchesIdentity(target, sourceIdentity))) {
@@ -490,7 +592,7 @@ async function commitFileNoClobber(from, target, { onCopyPrepared } = {}) {
   // hard-link/copy completed. The committed target remains valid either way.
   let sourceRemoved = !(await statFile(from));
   if (!sourceRemoved && await fileMatchesIdentity(from, sourceIdentity)) {
-    await fs.rm(from, { force: true }).catch(() => {});
+    await retryTransient(() => fs.rm(from, { force: true })).catch(() => {});
     sourceRemoved = !(await statFile(from));
   }
   return {
@@ -505,7 +607,7 @@ async function commitStagedFileToUnique(from, dir, baseName, extension) {
   for (let attempt = 0; attempt < 500; attempt += 1) {
     const target = numberedPath(dir, baseName, extension, attempt);
     try {
-      return (await commitFileNoClobber(from, target)).target;
+      return await moveFile(from, target);
     } catch (error) {
       if (error?.code !== 'EEXIST') throw error;
     }
@@ -523,9 +625,25 @@ async function recordingStagingPath(recordingsDir, extension) {
   return path.join(tempDir, `rp4-${crypto.randomUUID()}.part.${extension}`);
 }
 
-/** Moves only when the destination did not appear concurrently. */
+/**
+ * Moves only when the destination did not appear concurrently. A move whose source
+ * could not be removed (a player or scanner holds it open without delete sharing) is
+ * rolled back and reported, instead of silently turning into a copy that leaves both
+ * names behind.
+ */
 async function moveFile(from, to) {
-  return (await commitFileNoClobber(from, to)).target;
+  const result = await commitFileNoClobber(from, to);
+  if (result.sourceRemoved) return result.target;
+  // A different file now at the source path means our file did move.
+  if (!(await fileMatchesIdentity(from, result.sourceIdentity))) return result.target;
+  const targetIsOurs = result.sourceContentIdentity
+    ? await fileMatchesContentIdentity(to, result.sourceContentIdentity)
+    : await fileMatchesIdentity(to, result.sourceIdentity);
+  if (targetIsOurs) await retryTransient(() => fs.rm(to, { force: true })).catch(() => {});
+  throw codedError(
+    'SOURCE_NOT_REMOVED',
+    '다른 프로그램이 원본 파일을 사용 중이라 이동하지 못했습니다.'
+  );
 }
 
 function isDirectChildPath(parent, candidate) {
@@ -749,7 +867,7 @@ async function writeAtomicScreenshot(dir, format, buffer) {
     await handle.sync();
     await handle.close();
     handle = null;
-    await fs.rename(temporary, filePath);
+    await retryTransient(() => fs.rename(temporary, filePath));
     return filePath;
   } catch (error) {
     await handle?.close().catch(() => {});
@@ -1421,8 +1539,13 @@ class RecordingManager {
         }
       }
 
-      await fs.rm(fullPath, { force: true });
-      removed += 1;
+      try {
+        await retryTransient(() => fs.rm(fullPath, { force: true }));
+        removed += 1;
+      } catch (error) {
+        // A locked leftover must not stop the app from starting.
+        failed.push({ filePath: fullPath, error: error?.message || String(error) });
+      }
     }
 
     for (const entry of entries) {
@@ -1653,7 +1776,12 @@ class RecordingManager {
       }
       if (!existing.length) continue;
       const quarantine = path.join(tempDir, 'recovery-quarantine');
-      await fs.mkdir(quarantine, { recursive: true });
+      try {
+        await fs.mkdir(quarantine, { recursive: true });
+      } catch (error) {
+        failed.push({ filePath: quarantine, error: error?.message || String(error) });
+        continue;
+      }
       for (const candidate of existing) {
         const target = path.join(quarantine, path.basename(candidate));
         await this.moveFile(candidate, target).catch((error) => {
@@ -1819,7 +1947,14 @@ class RecordingManager {
       3,
       Math.floor(MAX_LOSSLESS_IN_FLIGHT_BYTES / frameBytes)
     ));
-    const maxQueuedBytes = Math.max(this.maxSessionQueuedBytes, frameBytes);
+    // Video and audio share one byte budget. The renderer may legitimately have
+    // `maxInFlightFrames` frames plus its audio queue outstanding, so a budget of a
+    // single frame failed 5K/6K sessions (3 x 56-155MiB frames > 128MiB) as soon as the
+    // disk fell slightly behind, even though the renderer was within its own limits.
+    const maxQueuedBytes = Math.max(
+      this.maxSessionQueuedBytes,
+      maxInFlightFrames * frameBytes + MAX_LOSSLESS_AUDIO_QUEUE_BYTES
+    );
 
     const sessionId = crypto.randomUUID();
     const baseName = [
@@ -1888,6 +2023,7 @@ class RecordingManager {
       frameCount: 0,
       firstFrameTimestampUs: null,
       lastFrameTimestampUs: null,
+      timeline: createLosslessTimeline(),
       rawBytes: 0,
       audioBytes: 0,
       queuedBytes: 0,
@@ -1990,6 +2126,11 @@ class RecordingManager {
           if (session.firstFrameTimestampUs == null) session.firstFrameTimestampUs = timestampUs;
           session.lastFrameTimestampUs = timestampUs;
         }
+        placeLosslessFrame(session.timeline, {
+          fps: session.fps,
+          firstTimestampUs: session.firstFrameTimestampUs,
+          timestampUs
+        });
       }
 
       const totalBytes = session.rawBytes + session.audioBytes;
@@ -2136,13 +2277,28 @@ class RecordingManager {
     const expectedAudioBytes = durationMs / 1000
       * session.audioSampleRate * session.audioChannels * 2;
     const audioPadded = hasAudio && audioStats.size < expectedAudioBytes * 0.98;
+    const timelinePlan = planLosslessTimeline(session.timeline, {
+      frameCount: session.frameCount,
+      fps: session.fps,
+      durationMs
+    });
+    const muxFrames = timelinePlan ? timelinePlan.totalSlots : session.frameCount;
+    const muxDurationMs = timelinePlan ? timelinePlan.totalSlots * 1000 / session.fps : durationMs;
+    const feedStdin = timelinePlan?.needsFeed
+      ? (stream) => feedLosslessFrames(stream, {
+        rawPath: session.rawPath,
+        frameBytes: session.frameBytes,
+        frameCount: session.frameCount,
+        plan: timelinePlan
+      })
+      : null;
     const args = [
       '-y',
       '-f', 'rawvideo',
       '-pixel_format', 'bgra',
       '-video_size', `${session.width}x${session.height}`,
-      '-framerate', effectiveFps.toFixed(6),
-      '-i', session.rawPath
+      '-framerate', timelinePlan ? String(session.fps) : effectiveFps.toFixed(6),
+      '-i', feedStdin ? 'pipe:0' : session.rawPath
     ];
     if (hasAudio) {
       args.push(
@@ -2167,16 +2323,17 @@ class RecordingManager {
       const jobId = `lossless:${session.sessionId}`;
       await ffmpeg.run(args, {
         jobId,
-        totalDurationMs: durationMs,
-        inputBytes: session.rawBytes + (audioStats?.size || 0),
+        totalDurationMs: muxDurationMs,
+        inputBytes: muxFrames * session.frameBytes + (audioStats?.size || 0),
+        feedStdin,
         onProgress: (ratio) => this.emit('recording:convert-progress', {
           phase: 'lossless-finalize',
           ratio
         })
       });
       await ffmpeg.validateMedia(finalizingPath, {
-        expectedDurationMs: durationMs,
-        expectedFrames: session.frameCount,
+        expectedDurationMs: muxDurationMs,
+        expectedFrames: muxFrames,
         requireAudio: hasAudio,
         maxDurationRatio: 1.05,
         jobId
@@ -2566,6 +2723,14 @@ class RecordingManager {
     if (!session || session.handleClosed) return;
     session.handleClosed = true;
     try {
+      // One flush per recording (not per chunk): the file is committed and indexed as
+      // complete right after this, so it must not survive a power loss as zero-filled data.
+      // A failed flush must never skip the close, so guard the call itself too.
+      try {
+        await session.handle.sync?.();
+      } catch {
+        // Best effort: the close below still reports a real write failure.
+      }
       await session.handle.close();
     } catch (error) {
       const message = `녹화 파일을 닫는 중 오류가 발생했습니다. ${error?.message || error}`;
@@ -3305,7 +3470,7 @@ class RecordingManager {
             && buffer[0] === 0xff && buffer[1] === 0xd8
             && buffer[buffer.length - 2] === 0xff && buffer[buffer.length - 1] === 0xd9;
           if (!generatedValid) throw new Error('생성된 영상 썸네일이 올바르지 않습니다.');
-          await fs.rename(temporary, output);
+          await retryTransient(() => fs.rename(temporary, output));
         } finally {
           await fs.rm(temporary, { force: true }).catch(() => {});
         }
@@ -3554,6 +3719,10 @@ module.exports = {
   writeAtomicScreenshot,
   toBoundedBuffer,
   pruneThumbnailCache,
+  retryTransient,
+  createLosslessTimeline,
+  placeLosslessFrame,
+  planLosslessTimeline,
   MAX_IPC_CHUNK_BYTES,
   MAX_SESSION_QUEUED_BYTES,
   MAX_SCREENSHOT_BYTES,

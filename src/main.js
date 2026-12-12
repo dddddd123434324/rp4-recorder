@@ -133,7 +133,9 @@ function beginSystemSessionShutdown() {
   const hardTimer = setTimeout(() => {
     recordings?.abandonForRecovery('Windows 종료 제한 시간 초과');
     void recordings?.closeAllSessions().catch(() => {});
-    app.exit(0);
+    // Do not leave FFmpeg writing into staging files that the next start will recover.
+    void ffmpeg.cancelAll({ timeoutMs: 1000 }).catch(() => {});
+    setTimeout(() => app.exit(0), 1000).unref?.();
   }, SYSTEM_SESSION_END_HARD_DEADLINE_MS);
   systemSessionShutdownPromise = shutdown({
     clipShutdownMode: systemSessionClipShutdownMode(),
@@ -216,19 +218,24 @@ async function shutdown({
         process.stderr.write(`shutdown recordings error: ${error?.message || error}\n`);
       }
       if (drainResult?.shutdownFailed && clipShutdownMode !== 'discard') {
+        // Both calls below stay inside cleanup(): a rejection here used to escape with
+        // isQuitting = true and hotkeys released, leaving an app that could not be closed.
         if (systemSessionEnding) {
-          await windows.drainRecordings(mainWindow, recordings, {
+          await cleanup('recordings discard', () => windows.drainRecordings(mainWindow, recordings, {
             timeoutMs: Math.min(drainTimeoutMs, 3000),
             maxTotalMs: Math.min(drainMaxTotalMs, 5000),
             clipShutdownMode: 'discard',
             timeoutFailureReason: failureReason
-          });
+          }));
         } else {
-        const decision = await windows.confirmClipSaveFailure(
-          mainWindow,
-          drainResult.error,
-          settings.value.language
-        );
+        let decision = 'discard';
+        await cleanup('clip save prompt', async () => {
+          decision = await windows.confirmClipSaveFailure(
+            mainWindow,
+            drainResult.error,
+            settings.value.language
+          );
+        });
         if (decision === 'return') {
           isQuitting = false;
           try {
@@ -238,12 +245,12 @@ async function shutdown({
           }
           return false;
         }
-        await windows.drainRecordings(mainWindow, recordings, {
+        await cleanup('recordings discard', () => windows.drainRecordings(mainWindow, recordings, {
           timeoutMs: drainTimeoutMs,
           maxTotalMs: drainMaxTotalMs,
           clipShutdownMode: 'discard',
           timeoutFailureReason: failureReason
-        });
+        }));
         }
       }
     }

@@ -238,15 +238,20 @@
     const epochs = [...session.completedEpochs, current].filter((epoch) => epoch?.initChunk);
     if (state.clip === session && !session.stopping) {
       try {
-        startEpoch(session);
+        try {
+          startEpoch(session);
+        } catch {
+          // One immediate retry covers a transient encoder start failure.
+          startEpoch(session);
+        }
       } catch (error) {
         // `current` has already stopped, but it still belongs to the rolling buffer.
-        // Keep it available for an immediate retry instead of clearing the buffer before
-        // a successor recorder is known to be running.
         if (current && !session.completedEpochs.includes(current)) {
           session.completedEpochs.push(current);
         }
         session.currentEpoch = null;
+        // Nothing is recording any more, so do not keep showing clip mode as active.
+        failClipSession(session, error);
         throw error;
       }
     }
@@ -326,6 +331,8 @@
     }
 
     let capture = null;
+    let activeClipSession = null;
+    let processingFailure = null;
     try {
       RP4.ui.setStatus('클립 모드 준비 중', '최근 장면 버퍼를 준비하고 있습니다.', 'warn');
       state.previewGeneration += 1;
@@ -337,8 +344,14 @@
         profile,
         source: sourceSnapshot.source,
         mode: sourceSnapshot.mode,
-        areaSelection: sourceSnapshot.areaSelection
+        areaSelection: sourceSnapshot.areaSelection,
+        // Report crop/processing failures instead of buffering a frozen or blank picture.
+        onVideoProcessingFailure: (error) => {
+          processingFailure ||= error;
+          if (activeClipSession) failClipSession(activeClipSession, error);
+        }
       });
+      if (processingFailure) throw processingFailure;
 
       if (!RP4.lifecycle.isCurrent(operationId, 'starting-clip')) {
         capture.cleanup();
@@ -369,6 +382,7 @@
         stopping: false
       };
       startEpoch(session);
+      activeClipSession = session;
       for (const track of capture.stream.getTracks()) {
         track.addEventListener('ended', () => {
           failClipSession(session, new Error('캡처 소스가 종료되었습니다.'));
@@ -380,6 +394,15 @@
       RP4.app.startTimer();
       RP4.app.updateClipUi();
       RP4.ui.setStatus('클립 녹화 중', '최근 장면을 확보하고 있습니다.', 'recording');
+      // A window closed or a microphone unplugged while starting never fires 'ended'
+      // for listeners added afterwards, and a failure reported before state.clip was
+      // set could not stop the mode yet.
+      const endedTrack = capture.stream.getTracks().some((track) => track.readyState === 'ended');
+      if (session.failure) {
+        void stopClipMode(session, { failed: true });
+      } else if (endedTrack) {
+        failClipSession(session, new Error('캡처 소스가 종료되었습니다.'));
+      }
     } catch (error) {
       console.error(error);
       capture?.cleanup();

@@ -25,6 +25,28 @@ function getAcceleratorCandidates(accelerator) {
   return [...new Set(candidates.filter(Boolean))];
 }
 
+/**
+ * Canonical form used for duplicate detection: case-insensitive, modifier order
+ * independent and with Control/Ctrl/CommandOrControl, Esc/Escape and Return/Enter
+ * treated as the same key (they register as the same shortcut on Windows).
+ */
+function acceleratorSignature(accelerator = '') {
+  const order = ['commandorcontrol', 'alt', 'shift', 'super', 'meta'];
+  const parts = String(accelerator)
+    .split('+')
+    .map((part) => part.trim().toLowerCase())
+    .filter(Boolean)
+    .map((part) => {
+      if (part === 'control' || part === 'ctrl' || part === 'cmdorctrl') return 'commandorcontrol';
+      if (part === 'escape') return 'esc';
+      if (part === 'enter') return 'return';
+      return part;
+    });
+  const modifiers = order.filter((modifier) => parts.includes(modifier));
+  const keys = parts.filter((part) => !order.includes(part));
+  return [...modifiers, ...keys].join('+');
+}
+
 class HotkeyManager {
   constructor({ onTrigger }) {
     this.onTrigger = onTrigger;
@@ -45,7 +67,7 @@ class HotkeyManager {
         continue;
       }
 
-      const key = accelerator.toLowerCase();
+      const key = acceleratorSignature(accelerator);
       if (used.has(key)) {
         this.registrations[action] = { registered: false, reason: 'duplicate' };
         continue;
@@ -95,4 +117,4 @@ class HotkeyManager {
   }
 }
 
-module.exports = { HotkeyManager, getAcceleratorCandidates };
+module.exports = { HotkeyManager, getAcceleratorCandidates, acceleratorSignature };

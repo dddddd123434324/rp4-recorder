@@ -173,6 +173,11 @@ function registerIpcHandlers(context) {
     } else {
       const hwnd = parseWindowHandle(id);
       clientCrop = hwnd ? await windowCrop.query(hwnd) : null;
+      if (!clientCrop && windowCrop.isUnavailable?.()) {
+        const error = new Error('창 정보를 읽는 도우미를 실행할 수 없어 창 스크린샷을 찍지 못했습니다. 화면 모드로 캡처해 주세요.');
+        error.code = 'CROP_HELPER_UNAVAILABLE';
+        throw error;
+      }
       if (!clientCrop) {
         throw new Error('최소화된 창은 원본 크기로 캡처할 수 없습니다. 창을 복원해 주세요.');
       }
@@ -195,7 +200,11 @@ function registerIpcHandlers(context) {
 
     let image = source.thumbnail;
     const size = image.getSize();
-    if (size.width !== width || size.height !== height) {
+    // Fractional DPI scales (125%, 175%) can round the thumbnail a pixel or two away from
+    // bounds x scaleFactor. That is still a native-resolution frame, so allow it.
+    const SIZE_TOLERANCE_PX = 2;
+    if (Math.abs(size.width - width) > SIZE_TOLERANCE_PX
+      || Math.abs(size.height - height) > SIZE_TOLERANCE_PX) {
       throw new Error(`원본 해상도 캡처에 실패했습니다. 요청 ${width}x${height}, 결과 ${size.width}x${size.height}`);
     }
     let crop = { x: 0, y: 0, width: size.width, height: size.height };
@@ -244,6 +253,9 @@ function registerIpcHandlers(context) {
     });
     return true;
   });
+  // One transfer port per lossless session; the main process closes it when the
+  // session stops instead of leaving every port of the app's lifetime open.
+  const losslessPorts = new Map();
   ipcMain.on('lossless:open-writer', (event, payload = {}) => {
     const port = event.ports?.[0];
     if (!port) return;
@@ -268,8 +280,17 @@ function registerIpcHandlers(context) {
       return;
     }
 
+    if (losslessPorts.has(sessionId)) {
+      rejectPort(new Error('이 무압축 녹화 세션에는 이미 전송 채널이 열려 있습니다.'));
+      return;
+    }
+    const portEntry = { port, closedByMain: false };
+    losslessPorts.set(sessionId, portEntry);
+
     const senderId = event.sender.id;
     port.on('close', () => {
+      if (losslessPorts.get(sessionId) === portEntry) losslessPorts.delete(sessionId);
+      if (portEntry.closedByMain) return;
       sendToWriter({
         type: 'fatal',
         error: serializeError(
@@ -534,9 +555,19 @@ function registerIpcHandlers(context) {
     }
   });
 
-  handleMain('lossless:stop', async (event, payload = {}) => (
-    recordings.stopLossless(payload, { webContentsId: event.sender.id })
-  ));
+  handleMain('lossless:stop', async (event, payload = {}) => {
+    try {
+      return await recordings.stopLossless(payload, { webContentsId: event.sender.id });
+    } finally {
+      const sessionId = String(payload.sessionId || '');
+      const entry = losslessPorts.get(sessionId);
+      if (entry && !recordings.losslessSessions?.has(sessionId)) {
+        entry.closedByMain = true;
+        losslessPorts.delete(sessionId);
+        entry.port.close();
+      }
+    }
+  });
 
   handleMain('screenshot:save', async (_event, payload = {}) => {
     if (folderDialogActive) {
@@ -545,7 +576,12 @@ function registerIpcHandlers(context) {
     return recordings.saveScreenshot(payload);
   });
 
-  handleMain('convert:cancel', async (_event, jobId) => ffmpeg.cancel(String(jobId || '')));
+  // The renderer may only cancel its own conversion jobs, not verification, recovery,
+  // thumbnail or lossless finalization work.
+  handleMain('convert:cancel', async (_event, jobId) => {
+    const id = String(jobId || '');
+    return id.startsWith('convert:') ? ffmpeg.cancel(id) : false;
+  });
 
   handleMain('folder:open-recordings', async () => {
     await paths.ensureRecordingDirs(settings.recordingsDir);

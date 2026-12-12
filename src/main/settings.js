@@ -5,6 +5,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 
 const paths = require('./paths');
+const { retryTransient } = require('./fs-retry');
 
 const DEFAULT_HOTKEYS = {
   recordToggle: 'CommandOrControl+Shift+R',
@@ -324,10 +325,18 @@ class SettingsStore {
     if (Buffer.byteLength(serialized, 'utf8') > MAX_SETTINGS_BYTES) {
       throw new Error('설정 크기가 허용 범위를 초과했습니다.');
     }
+    let handle = null;
     try {
-      await fs.writeFile(temporary, serialized, 'utf8');
-      await fs.rename(temporary, target);
+      // write -> sync -> close -> rename: without the flush a power loss right after the
+      // rename can leave an empty settings file, which load() treats as corrupt and resets.
+      handle = await fs.open(temporary, 'wx');
+      await handle.writeFile(serialized, 'utf8');
+      await handle.sync();
+      await handle.close();
+      handle = null;
+      await retryTransient(() => fs.rename(temporary, target));
     } finally {
+      await handle?.close().catch(() => {});
       await fs.rm(temporary, { force: true }).catch(() => {});
     }
   }

@@ -177,6 +177,11 @@ function isPlausibleRecordingsDir(value) {
   return true;
 }
 
+/** UNC (\\server\share), device (\\?\UNC\...) and forward-slash network paths. */
+function isNetworkPath(value) {
+  return /^[\\/]{2}/.test(String(value).trim());
+}
+
 function normalizeRecordingsDir(value, fallback) {
   const safeFallback = fallback || defaultRecordingsDir();
   if (!isPlausibleRecordingsDir(value)) return safeFallback;
@@ -204,8 +209,22 @@ async function migrateLegacySettings() {
   if (!(await pathExists(LEGACY_CONFIG_FILE))) return { migrated: false, reason: 'no-legacy' };
 
   try {
+    // D:\RP4 is a shared location that other local users can often write to, so the file
+    // is untrusted. Never adopt a network (UNC) recordings folder from it: creating that
+    // folder would send this user's credentials to whoever named the share.
+    const stats = await fs.stat(LEGACY_CONFIG_FILE);
+    if (!stats.isFile() || stats.size > 1024 * 1024) {
+      return { migrated: false, reason: 'invalid-legacy' };
+    }
+    const legacy = JSON.parse(await fs.readFile(LEGACY_CONFIG_FILE, 'utf8'));
+    if (!legacy || typeof legacy !== 'object' || Array.isArray(legacy)) {
+      return { migrated: false, reason: 'invalid-legacy' };
+    }
+    if (typeof legacy.recordingsDir === 'string' && isNetworkPath(legacy.recordingsDir)) {
+      delete legacy.recordingsDir;
+    }
     await fs.mkdir(configDir(), { recursive: true });
-    await fs.copyFile(LEGACY_CONFIG_FILE, target);
+    await fs.writeFile(target, JSON.stringify(legacy, null, 2), { encoding: 'utf8', flag: 'wx' });
     return { migrated: true, from: LEGACY_CONFIG_FILE };
   } catch (error) {
     return { migrated: false, reason: error.message };
@@ -309,6 +328,7 @@ module.exports = {
   isPlausibleRecordingsDir,
   normalizeRecordingsDir,
   isInside,
+  isNetworkPath,
   migrateLegacySettings,
   resolveRecordingsDir,
   ensureRecordingDirs

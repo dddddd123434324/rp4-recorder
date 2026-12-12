@@ -43,7 +43,7 @@
    * leak a live capture (leaving the screen-capture indicator lit).
    */
   async function startPreview() {
-    if (!state.selectedSource || RP4.lifecycle.isBusy()) return;
+    if (!state.selectedSource || RP4.lifecycle.isBusy() || state.windowHidden) return;
 
     const generation = ++state.previewGeneration;
     cleanupPreview();
@@ -718,6 +718,8 @@
         queuedBytes: 0,
         failure: null,
         finalized: false,
+        recorderStarted: false,
+        recorderStopped: false,
         stopping: startGate.stopping,
         cancelled: startGate.cancelled,
         starting: true,
@@ -752,9 +754,11 @@
           );
         });
         recorder.addEventListener('stop', () => {
+          context.recorderStopped = true;
           void finalizeRecording(context);
         }, { once: true });
         recorder.start(CHUNK_INTERVAL_MS);
+        context.recorderStarted = true;
         assertStartStillCurrent(context);
       }
       context.startedAt = Date.now();
@@ -774,6 +778,10 @@
             failRecording(context, new Error('캡처 소스가 종료되었습니다.'));
           }
         }, { once: true });
+      }
+      // A source that ended during start-up never fires 'ended' for these listeners.
+      if (capture.stream.getTracks().some((track) => track.readyState === 'ended')) {
+        failRecording(context, new Error('캡처 소스가 종료되었습니다.'));
       }
 
       RP4.app.updateRecordingUi();
@@ -858,15 +866,24 @@
       return;
     }
     try {
-      if (context.recorder.state !== 'inactive') {
-        context.recorder.stop();
-        armRecorderStopTimeout(context);
-      } else {
-        void finalizeRecording(context);
-      }
+      if (!requestRecorderStop(context)) void finalizeRecording(context);
     } catch {
       void finalizeRecording(context);
     }
+  }
+
+  /**
+   * Stops MediaRecorder and leaves finalizing to its 'stop' event. `state` becomes
+   * 'inactive' synchronously inside stop() (and when the recorder errors), but the final
+   * dataavailable Blob and the stop event are delivered afterwards. Finalizing on
+   * 'inactive' alone closed the session before that last chunk was queued, so it was
+   * dropped. Returns false when no stop event can arrive and the caller must finalize.
+   */
+  function requestRecorderStop(context) {
+    if (!context.recorderStarted || context.recorderStopped) return false;
+    if (context.recorder.state !== 'inactive') context.recorder.stop();
+    armRecorderStopTimeout(context);
+    return true;
   }
 
   function enqueueChunk(context, blob, { terminal = false } = {}) {
@@ -927,13 +944,8 @@
       await finalizeLosslessRecording(context);
       return;
     }
-    if (context.recorder.state === 'inactive') {
-      await finalizeRecording(context);
-      return;
-    }
     try {
-      context.recorder.stop();
-      armRecorderStopTimeout(context);
+      if (!requestRecorderStop(context)) await finalizeRecording(context);
     } catch (error) {
       context.failure ||= error?.message || 'MediaRecorder를 중지하지 못했습니다.';
       await finalizeRecording(context);

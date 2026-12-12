@@ -936,6 +936,9 @@
     });
 
     window.rp4.onWindowVisibility(({ visible } = {}) => {
+      // Remembered even while busy, so finishing a hotkey recording in the tray does
+      // not reopen the preview capture behind a hidden window.
+      state.windowHidden = visible === false;
       const idle = !state.recording && !state.startingRecording && !state.clip
         && !state.clipSaving && !state.clipStartPromise;
       if (!idle) return;
@@ -1087,9 +1090,11 @@
       bindEvents();
     } catch (error) {
       console.error(error);
-      document.body.innerHTML =
-        '<div style="padding:32px;color:#fff;font-family:sans-serif">'
-        + 'RP4 화면을 초기화할 수 없습니다.</div>';
+      // Inline style attributes are blocked by the CSP, so set styles through the DOM.
+      const message = document.createElement('div');
+      message.textContent = 'RP4 화면을 초기화할 수 없습니다.';
+      Object.assign(message.style, { padding: '32px', color: '#fff', fontFamily: 'sans-serif' });
+      document.body.replaceChildren(message);
       return;
     }
 

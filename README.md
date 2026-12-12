@@ -21,7 +21,7 @@ Windows용 화면 녹화 프로그램입니다. H.264 영상을 MP4로 바로 �
 
 ### 다운로드
 
-[GitHub Releases](https://github.com/dddddd123434324/rp4-recoder/releases/latest)에서 설치판 또는 포터블 버전을 받을 수 있습니다.
+[GitHub Releases](https://github.com/dddddd123434324/rp4-recorder/releases/latest)에서 설치판 또는 포터블 버전을 받을 수 있습니다.
 
 Microsoft Store 배포 중입니다.
 
@@ -47,7 +47,7 @@ RP4 Recorder is a Windows screen recorder. It writes H.264 video directly to MP4
 
 ### Download
 
-Download the installer or portable build from [GitHub Releases](https://github.com/dddddd123434324/rp4-recoder/releases/latest).
+Download the installer or portable build from [GitHub Releases](https://github.com/dddddd123434324/rp4-recorder/releases/latest).
 
 Microsoft Store distribution is in preparation.
 

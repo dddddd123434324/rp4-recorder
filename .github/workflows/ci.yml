@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+# The jobs only read the repository; keep the token from having write access.
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: windows-latest

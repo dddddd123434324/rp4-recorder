@@ -232,7 +232,15 @@
   }
 
   /** Runs the action for a hotkey, whether it arrived globally or locally. */
+  // A held key can re-fire before the first action has changed state; the second press
+  // would then cancel a recording that is still starting.
+  const HOTKEY_DEBOUNCE_MS = 300;
+  const lastDispatchAt = new Map();
+
   async function dispatch(action) {
+    const now = Date.now();
+    if (now - (lastDispatchAt.get(action) || 0) < HOTKEY_DEBOUNCE_MS) return;
+    lastDispatchAt.set(action, now);
     if (state.editingHotkey || state.sourceSelectionPending || RP4.dialog.isDialogOpen()) return;
     if (!RP4.els.sourceModal?.classList.contains('hidden')) return;
 
@@ -262,7 +270,7 @@
    * succeed the key never reaches the renderer, so this cannot double-fire.
    */
   async function handleLocal(event) {
-    if (state.editingHotkey || event.defaultPrevented) return;
+    if (state.editingHotkey || event.defaultPrevented || event.repeat) return;
     if (RP4.dialog.isDialogOpen()) return;
     if (util.isTypingTarget(event.target)) return;
 

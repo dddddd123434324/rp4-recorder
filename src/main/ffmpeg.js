@@ -4,7 +4,11 @@ const { spawn } = require('node:child_process');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const os = require('node:os');
 
+// ffmpeg-static returns process.env.FFMPEG_BIN when it is set. A variable left behind by
+// another tool would silently swap the bundled, tested binary for an unknown one.
+delete process.env.FFMPEG_BIN;
 const ffmpegStaticPath = require('ffmpeg-static');
 
 /**
@@ -51,6 +55,44 @@ function resolveTimeoutMs(totalDurationMs = 0, timeoutMs, inputBytes = 0) {
   );
 }
 
+/**
+ * `+faststart` makes the MP4/MOV muxer rewrite the whole file in its trailer to move the
+ * moov atom to the front. FFmpeg emits no `-progress` record during that pass, so a fixed
+ * no-progress window kills long recordings on slow disks right before they finish. Extend
+ * the window by the time needed to copy the bytes already written at the minimum
+ * processing rate. Jobs without faststart keep the fixed window.
+ */
+function usesFaststart(args = []) {
+  return args.some((arg) => typeof arg === 'string' && /(^|\+)faststart\b/.test(arg));
+}
+
+function progressStallTimeoutMs(args = [], writtenBytes = 0) {
+  const bytes = Number(writtenBytes);
+  if (!usesFaststart(args) || !Number.isFinite(bytes) || bytes <= 0) {
+    return PROGRESS_STALL_TIMEOUT_MS;
+  }
+  return Math.min(
+    MAX_JOB_TIMEOUT_MS,
+    PROGRESS_STALL_TIMEOUT_MS + Math.ceil(bytes / MIN_PROCESSING_BYTES_PER_SECOND * 1000)
+  );
+}
+
+// Background work that must not compete with a recording's encoder for CPU and disk.
+const BACKGROUND_JOB_PREFIXES = ['verify:', 'optimize:', 'thumbnail:', 'recover:'];
+
+function isBackgroundJob(jobId) {
+  return typeof jobId === 'string' && BACKGROUND_JOB_PREFIXES.some((prefix) => jobId.startsWith(prefix));
+}
+
+function lowerProcessPriority(pid) {
+  if (!pid) return;
+  try {
+    os.setPriority(pid, os.constants.priority.PRIORITY_BELOW_NORMAL);
+  } catch {
+    // Not fatal: the job still runs at normal priority.
+  }
+}
+
 function timeoutError(timeoutMs, { stalled = false } = {}) {
   const error = new Error(stalled
     ? `FFmpeg 작업 진행이 ${Math.ceil(timeoutMs / 1000)}초 동안 멈췄습니다.`
@@ -69,6 +111,17 @@ function parseProgress(text) {
   return result;
 }
 
+/** Writes one buffer and resolves once the stream has accepted it (honours backpressure). */
+function writeToStream(stream, buffer) {
+  return new Promise((resolve, reject) => {
+    if (!stream || stream.destroyed || stream.writableEnded) {
+      reject(new Error('FFmpeg 입력 스트림이 닫혔습니다.'));
+      return;
+    }
+    stream.write(buffer, (error) => (error ? reject(error) : resolve()));
+  });
+}
+
 /**
  * Runs ffmpeg. Reports progress when `totalDurationMs` is known and calls `onProgress`
  * with a 0..1 ratio. The returned promise rejects with `code === 'CANCELLED'` when the
@@ -80,7 +133,8 @@ function run(args, {
   jobId,
   captureProgress = false,
   timeoutMs,
-  inputBytes = 0
+  inputBytes = 0,
+  feedStdin = null
 } = {}) {
   const executable = resolveExecutable();
   if (!executable) {
@@ -93,14 +147,16 @@ function run(args, {
     error.code = 'DUPLICATE_JOB_ID';
     return Promise.reject(error);
   }
-  const fullArgs = ['-hide_banner', '-nostdin', '-nostats', '-progress', 'pipe:1', ...args];
+  // Errors only: info-level stderr used to fill the 8 KB tail kept for error messages.
+  const fullArgs = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-nostats', '-progress', 'pipe:1', ...args];
   const effectiveTimeoutMs = resolveTimeoutMs(totalDurationMs, timeoutMs, inputBytes);
 
   return new Promise((resolve, reject) => {
     const child = spawn(executable, fullArgs, {
       windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe']
+      stdio: [typeof feedStdin === 'function' ? 'pipe' : 'ignore', 'pipe', 'pipe']
     });
+    if (isBackgroundJob(jobId)) lowerProcessPriority(child.pid);
 
     let cancelled = false;
     let timedOut = false;
@@ -124,6 +180,9 @@ function run(args, {
     let finalProgress = {};
     let lastProgressAt = Date.now();
     let lastProgressSignature = '';
+    let writtenBytes = 0;
+    let stallTimeoutMs = PROGRESS_STALL_TIMEOUT_MS;
+    let feedError = null;
 
     const markProgress = (fields) => {
       // A repeating `progress=continue` record alone is not useful: only changed output
@@ -136,6 +195,11 @@ function run(args, {
       if (signature && signature !== '||' && signature !== lastProgressSignature) {
         lastProgressSignature = signature;
         lastProgressAt = Date.now();
+      }
+      const totalSize = Number(fields.total_size);
+      if (Number.isFinite(totalSize) && totalSize > writtenBytes) {
+        writtenBytes = totalSize;
+        stallTimeoutMs = progressStallTimeoutMs(args, writtenBytes);
       }
     };
     const clearTimers = () => {
@@ -171,12 +235,25 @@ function run(args, {
       if (stderr.length > 8000) stderr = stderr.slice(-8000);
     });
 
+    if (typeof feedStdin === 'function' && child.stdin) {
+      // EPIPE after FFmpeg exits (or is killed) surfaces through the feeder's promise.
+      child.stdin.on('error', () => {});
+      Promise.resolve()
+        .then(() => feedStdin(child.stdin))
+        .then(() => { child.stdin.end(); })
+        .catch((error) => {
+          feedError = error || new Error('FFmpeg 입력 전송에 실패했습니다.');
+          child.stdin.destroy();
+          child.kill('SIGKILL');
+        });
+    }
+
     timeout = setTimeout(() => {
       timedOut = true;
       child.kill('SIGKILL');
     }, effectiveTimeoutMs);
     stallTimer = setInterval(() => {
-      if (Date.now() - lastProgressAt <= PROGRESS_STALL_TIMEOUT_MS) return;
+      if (Date.now() - lastProgressAt <= stallTimeoutMs) return;
       stalled = true;
       child.kill('SIGKILL');
     }, PROGRESS_STALL_CHECK_MS);
@@ -187,7 +264,7 @@ function run(args, {
       resolveClosed();
       reject(timedOut
         ? timeoutError(effectiveTimeoutMs)
-        : stalled ? timeoutError(PROGRESS_STALL_TIMEOUT_MS, { stalled: true }) : error);
+        : stalled ? timeoutError(stallTimeoutMs, { stalled: true }) : error);
     });
 
     child.on('close', (code) => {
@@ -205,13 +282,21 @@ function run(args, {
         return;
       }
       if (stalled) {
-        reject(timeoutError(PROGRESS_STALL_TIMEOUT_MS, { stalled: true }));
+        reject(timeoutError(stallTimeoutMs, { stalled: true }));
         return;
       }
       if (cancelled) {
         const error = new Error('작업이 취소되었습니다.');
         error.code = 'CANCELLED';
         reject(error);
+        return;
+      }
+      if (feedError && code !== 0) {
+        reject(new Error(stderr.trim() || feedError.message || String(feedError), { cause: feedError }));
+        return;
+      }
+      if (feedError) {
+        reject(feedError);
         return;
       }
       if (code === 0) {
@@ -383,13 +468,14 @@ async function concatSegments(inputPaths, outputPath, options = {}) {
   try {
     const args = [
       '-y',
+      // +genpts is an input flag; after -i it applied to the output and had no effect.
+      '-fflags', '+genpts',
       '-f', 'concat',
       '-safe', '0',
       '-i', listPath,
       '-map', '0:v:0',
       '-map', options.requireAudio ? '0:a:0' : '0:a?',
-      '-c', 'copy',
-      '-fflags', '+genpts'
+      '-c', 'copy'
     ];
     if (path.extname(outputPath).toLowerCase() === '.mp4') {
       args.push('-movflags', '+faststart');
@@ -591,6 +677,9 @@ module.exports = {
   PROGRESS_STALL_TIMEOUT_MS,
   MIN_PROCESSING_BYTES_PER_SECOND,
   resolveTimeoutMs,
+  progressStallTimeoutMs,
+  isBackgroundJob,
+  writeToStream,
   waitForClose,
   run,
   cancel,
