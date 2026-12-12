@@ -34,9 +34,29 @@ function getDisplayPayload() {
       bounds: display.bounds,
       workArea: display.workArea,
       scaleFactor: display.scaleFactor,
+      physicalBounds: physicalBoundsFor(display),
       primary: display.id === primaryId
     }))
   };
+}
+
+/**
+ * Physical-pixel rectangle of a display, where the platform can tell us. On mixed-DPI
+ * Windows desktops the DIP rectangles of different monitors do not line up with their
+ * physical layout, so the area selector needs the real pixels to map its overlay onto
+ * each monitor. Returns null where the API is missing or fails; the selector then keeps
+ * its single linear mapping.
+ */
+function physicalBoundsFor(display) {
+  if (typeof screen.dipToScreenRect !== 'function') return null;
+  try {
+    const rect = screen.dipToScreenRect(null, display.bounds);
+    const values = [rect?.x, rect?.y, rect?.width, rect?.height];
+    if (!values.every(Number.isFinite) || rect.width <= 0 || rect.height <= 0) return null;
+    return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+  } catch {
+    return null;
+  }
 }
 
 function rectIntersection(a, b) {
