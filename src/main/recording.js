@@ -2774,23 +2774,23 @@ class RecordingManager {
         }
       } catch (error) {
         await fs.rm(combinedPath, { force: true }).catch(() => {});
-        session.failed = `클립 세그먼트를 결합하지 못했습니다. ${error?.message || error}`.slice(0, 500);
-        // Preserve the largest complete segment as a visible partial recording. The
-        // remaining app-owned temp files stay recoverable on the next launch.
-        const candidates = await Promise.all(session.segmentPaths.map(async (filePath) => ({
-          filePath,
-          stats: await statFile(filePath)
-        })));
-        const largest = candidates.filter((entry) => entry.stats?.size > 0)
-          .sort((a, b) => b.stats.size - a.stats.size)[0];
-        if (largest) session.tempPath = largest.filePath;
+        // A recent clip has a privacy boundary, so an untrimmed epoch must never be
+        // published. Fall back to the newest epoch alone: finalize() re-encodes it to the
+        // clip window and saves it as a partial clip. Older epochs are removed with it.
+        const newest = session.segmentPaths[session.segmentPaths.length - 1];
+        for (const filePath of session.segmentPaths) {
+          if (filePath !== newest) session.cleanupTempPaths.add(filePath);
+        }
+        session.tempPath = newest;
+        session.clipConcatFailure = `클립 세그먼트를 결합하지 못해 마지막 구간만 저장했습니다. ${error?.message || error}`
+          .slice(0, 500);
       }
     }
 
     const tempStats = await statFile(session.tempPath);
     session.bytes = Math.max(session.bytes, tempStats?.size || 0);
     if (session.bytes === 0) {
-      await fs.rm(session.tempPath, { force: true });
+      await this.discardSessionTemps(session);
       return null;
     }
 
@@ -2807,9 +2807,16 @@ class RecordingManager {
         ? payload.failureReason.trim().slice(0, 500)
         : null
     );
+    if (failureReason && session.forceRemux) {
+      // A failed recent clip is never saved untrimmed: whatever reached disk may start
+      // before the clip window. The renderer keeps the in-memory buffer for a retry.
+      await this.discardSessionTemps(session);
+      return null;
+    }
     const finalized = failureReason
       ? await this.keepPartial(session, failureReason, { durationMs })
       : await this.finalize(session, { durationMs });
+    const savedDurationMs = Number(finalized.durationMs) > 0 ? Number(finalized.durationMs) : durationMs;
     const stats = await statFile(finalized.filePath);
     const outcome = finalized.partial
       ? 'partial'
@@ -2825,7 +2832,7 @@ class RecordingManager {
       partial: Boolean(finalized.partial),
       failureReason: finalized.failureReason || null,
       outcome,
-      durationMs,
+      durationMs: savedDurationMs,
       stoppedAt: new Date().toISOString(),
       bytes: stats?.size || 0
     };
@@ -2838,12 +2845,12 @@ class RecordingManager {
     if (verificationPending) {
       this.enqueueVerification(
         finalized.filePath,
-        durationMs,
+        savedDurationMs,
         finalized.optimizable,
         Boolean(meta.hasSystemAudio || meta.hasMic)
       );
     } else if (finalized.optimizable && this.settings.value.optimizeMp4) {
-      this.enqueueOptimize(finalized.filePath, durationMs);
+      this.enqueueOptimize(finalized.filePath, savedDurationMs);
     }
 
     return {
@@ -2919,16 +2926,25 @@ class RecordingManager {
           jobId: `clip:${session.baseName}`,
           onProgress: progress
         });
-        await ffmpeg.validateMedia(staging, {
-          expectedDurationMs: recentDurationMs,
+        // After a failed epoch concat only the newest epoch is trimmed, and it may be
+        // shorter than the clip window. `-t` still caps it at the window.
+        const newestOnly = Boolean(session.clipConcatFailure);
+        const validated = await ffmpeg.validateMedia(staging, {
+          expectedDurationMs: newestOnly ? 0 : recentDurationMs,
           requireAudio: expectsAudio,
           maxDurationRatio: 1.05
         });
+        if (newestOnly && !(validated.durationMs > 0)) {
+          throw new Error('마지막 클립 구간에 저장할 장면이 없습니다.');
+        }
+        const savedDurationMs = newestOnly
+          ? Math.min(recentDurationMs, Math.round(validated.durationMs))
+          : recentDurationMs;
         const committed = await commitArtifact(
           staging,
           targetFormat,
           [session.tempPath],
-          recentDurationMs
+          savedDurationMs
         );
         return {
           filePath: committed.target,
@@ -2936,11 +2952,17 @@ class RecordingManager {
           converted: true,
           optimizable: false,
           cleanupPending: committed.cleanupPending,
-          journalPath: committed.journalPath
+          journalPath: committed.journalPath,
+          durationMs: savedDurationMs,
+          ...(newestOnly ? { partial: true, failureReason: session.clipConcatFailure } : {})
         };
       } catch (error) {
         await fs.rm(staging, { force: true }).catch(() => {});
-        return this.keepOriginal(session, error, { durationMs });
+        // Never fall back to the whole untrimmed buffer for a recent clip. The renderer
+        // reports the failure and keeps the in-memory buffer so the user can retry.
+        await this.discardSessionTemps(session);
+        throw new Error(`클립의 최근 구간을 잘라내지 못해 저장하지 않았습니다. ${error?.message || error}`
+          .slice(0, 500));
       }
     }
 
@@ -3067,6 +3089,19 @@ class RecordingManager {
       cleanupPending: committed.cleanupPending,
       journalPath: committed.journalPath
     };
+  }
+
+  /** Remove every temp file a session owns (used when nothing may be published). */
+  async discardSessionTemps(session) {
+    const targets = new Set([
+      session.tempPath,
+      ...(Array.isArray(session.segmentPaths) ? session.segmentPaths : []),
+      ...(session.cleanupTempPaths ? [...session.cleanupTempPaths] : [])
+    ].filter((filePath) => typeof filePath === 'string' && filePath));
+    for (const filePath of targets) {
+      // Retries cover a short-lived Windows/antivirus handle on a just-closed file.
+      await fs.rm(filePath, { force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
+    }
   }
 
   /** Conversion failed: keep the untouched recording so nothing is ever lost. */
