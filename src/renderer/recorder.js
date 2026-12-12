@@ -718,6 +718,8 @@
         queuedBytes: 0,
         failure: null,
         finalized: false,
+        recorderStarted: false,
+        recorderStopped: false,
         stopping: startGate.stopping,
         cancelled: startGate.cancelled,
         starting: true,
@@ -752,9 +754,11 @@
           );
         });
         recorder.addEventListener('stop', () => {
+          context.recorderStopped = true;
           void finalizeRecording(context);
         }, { once: true });
         recorder.start(CHUNK_INTERVAL_MS);
+        context.recorderStarted = true;
         assertStartStillCurrent(context);
       }
       context.startedAt = Date.now();
@@ -858,15 +862,24 @@
       return;
     }
     try {
-      if (context.recorder.state !== 'inactive') {
-        context.recorder.stop();
-        armRecorderStopTimeout(context);
-      } else {
-        void finalizeRecording(context);
-      }
+      if (!requestRecorderStop(context)) void finalizeRecording(context);
     } catch {
       void finalizeRecording(context);
     }
+  }
+
+  /**
+   * Stops MediaRecorder and leaves finalizing to its 'stop' event. `state` becomes
+   * 'inactive' synchronously inside stop() (and when the recorder errors), but the final
+   * dataavailable Blob and the stop event are delivered afterwards. Finalizing on
+   * 'inactive' alone closed the session before that last chunk was queued, so it was
+   * dropped. Returns false when no stop event can arrive and the caller must finalize.
+   */
+  function requestRecorderStop(context) {
+    if (!context.recorderStarted || context.recorderStopped) return false;
+    if (context.recorder.state !== 'inactive') context.recorder.stop();
+    armRecorderStopTimeout(context);
+    return true;
   }
 
   function enqueueChunk(context, blob, { terminal = false } = {}) {
@@ -927,13 +940,8 @@
       await finalizeLosslessRecording(context);
       return;
     }
-    if (context.recorder.state === 'inactive') {
-      await finalizeRecording(context);
-      return;
-    }
     try {
-      context.recorder.stop();
-      armRecorderStopTimeout(context);
+      if (!requestRecorderStop(context)) await finalizeRecording(context);
     } catch (error) {
       context.failure ||= error?.message || 'MediaRecorder를 중지하지 못했습니다.';
       await finalizeRecording(context);

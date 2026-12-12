@@ -30,6 +30,8 @@ const MIN_LOSSLESS_FREE_BYTES_TO_START = 2 * 1024 * 1024 * 1024;
 // The renderer deliberately drops frames when this budget is exhausted.
 const MAX_LOSSLESS_FRAME_BYTES = 192 * 1024 * 1024;
 const MAX_LOSSLESS_IN_FLIGHT_BYTES = 192 * 1024 * 1024;
+// Mirrors the renderer's cap on unacknowledged lossless PCM audio.
+const MAX_LOSSLESS_AUDIO_QUEUE_BYTES = 8 * 1024 * 1024;
 const MAX_RECORDING_DURATION_MS = 24 * 60 * 60 * 1000;
 const VERIFICATION_CONCURRENCY = 1;
 const VERIFICATION_SHUTDOWN_TIMEOUT_MS = 5000;
@@ -261,6 +263,94 @@ async function statFile(filePath) {
     return await fs.stat(filePath);
   } catch {
     return null;
+  }
+}
+
+/*
+ * Lossless frame timeline.
+ *
+ * Frames reach the raw file only when the disk keeps up, so a slow stretch leaves a gap in
+ * capture time. Muxing every stored frame at one average rate spread those gaps across
+ * the whole file and pulled the picture away from the audio. Instead each frame is placed
+ * on the nominal-fps grid by its capture timestamp, and a frame that is followed by a gap
+ * is repeated at mux time to fill it. Only exceptions are stored (frame index -> number
+ * of grid slots it fills, 0 for a frame that landed in an already-filled slot).
+ */
+function createLosslessTimeline() {
+  return { frames: 0, nextSlot: 0, repeats: new Map(), valid: true };
+}
+
+function placeLosslessFrame(timeline, { fps, firstTimestampUs, timestampUs }) {
+  if (!timeline) return;
+  const index = timeline.frames;
+  timeline.frames += 1;
+  if (!timeline.valid) return;
+  if (timestampUs == null || firstTimestampUs == null || !(fps > 0)) {
+    timeline.valid = false;
+    return;
+  }
+  let slot = index === 0 ? 0 : Math.round((timestampUs - firstTimestampUs) * fps / 1e6);
+  if (slot < timeline.nextSlot - 1) {
+    timeline.repeats.set(index, 0);
+    return;
+  }
+  // Absorb one slot of timestamp jitter instead of dropping the frame.
+  slot = Math.max(slot, timeline.nextSlot);
+  if (slot > timeline.nextSlot && index > 0) {
+    const previous = index - 1;
+    const filled = timeline.repeats.has(previous) ? timeline.repeats.get(previous) : 1;
+    timeline.repeats.set(previous, filled + slot - timeline.nextSlot);
+  }
+  timeline.nextSlot = slot + 1;
+}
+
+/**
+ * Returns how to mux a lossless session on the nominal grid, or null to keep the legacy
+ * average-rate mux (recovered sessions, missing timestamps, implausible timelines).
+ */
+function planLosslessTimeline(timeline, { frameCount, fps, durationMs }) {
+  if (!timeline?.valid || !(fps > 0) || frameCount < 1 || timeline.frames !== frameCount) {
+    return null;
+  }
+  const targetSlots = Math.max(1, Math.round(durationMs * fps / 1000));
+  if (timeline.nextSlot > targetSlots * 1.1 + fps) return null;
+  // Hold the last picture when more than a second of frames is missing at the end, so
+  // the audio for that stretch is not cut by -shortest.
+  const shortfall = targetSlots - timeline.nextSlot;
+  const tailRepeats = shortfall > fps ? shortfall : 0;
+  return {
+    totalSlots: timeline.nextSlot + tailRepeats,
+    tailRepeats,
+    repeats: timeline.repeats,
+    needsFeed: tailRepeats > 0 || timeline.repeats.size > 0
+  };
+}
+
+async function readExactly(handle, buffer, position) {
+  let offset = 0;
+  while (offset < buffer.length) {
+    const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, position + offset);
+    if (!bytesRead) throw new Error('무압축 원본 프레임 파일이 예상보다 짧습니다.');
+    offset += bytesRead;
+  }
+}
+
+/** Streams the raw frames to FFmpeg, repeating or skipping them as the plan says. */
+async function feedLosslessFrames(stream, { rawPath, frameBytes, frameCount, plan }) {
+  const handle = await fs.open(rawPath, 'r');
+  try {
+    const buffer = Buffer.allocUnsafe(frameBytes);
+    for (let index = 0; index < frameCount; index += 1) {
+      let count = plan.repeats.has(index) ? plan.repeats.get(index) : 1;
+      if (index === frameCount - 1) count += plan.tailRepeats;
+      if (count <= 0) continue;
+      await readExactly(handle, buffer, index * frameBytes);
+      for (let repeat = 0; repeat < count; repeat += 1) {
+        await ffmpeg.writeToStream(stream, buffer);
+      }
+    }
+  } finally {
+    await handle.close().catch(() => {});
   }
 }
 
@@ -1819,7 +1909,14 @@ class RecordingManager {
       3,
       Math.floor(MAX_LOSSLESS_IN_FLIGHT_BYTES / frameBytes)
     ));
-    const maxQueuedBytes = Math.max(this.maxSessionQueuedBytes, frameBytes);
+    // Video and audio share one byte budget. The renderer may legitimately have
+    // `maxInFlightFrames` frames plus its audio queue outstanding, so a budget of a
+    // single frame failed 5K/6K sessions (3 x 56-155MiB frames > 128MiB) as soon as the
+    // disk fell slightly behind, even though the renderer was within its own limits.
+    const maxQueuedBytes = Math.max(
+      this.maxSessionQueuedBytes,
+      maxInFlightFrames * frameBytes + MAX_LOSSLESS_AUDIO_QUEUE_BYTES
+    );
 
     const sessionId = crypto.randomUUID();
     const baseName = [
@@ -1888,6 +1985,7 @@ class RecordingManager {
       frameCount: 0,
       firstFrameTimestampUs: null,
       lastFrameTimestampUs: null,
+      timeline: createLosslessTimeline(),
       rawBytes: 0,
       audioBytes: 0,
       queuedBytes: 0,
@@ -1990,6 +2088,11 @@ class RecordingManager {
           if (session.firstFrameTimestampUs == null) session.firstFrameTimestampUs = timestampUs;
           session.lastFrameTimestampUs = timestampUs;
         }
+        placeLosslessFrame(session.timeline, {
+          fps: session.fps,
+          firstTimestampUs: session.firstFrameTimestampUs,
+          timestampUs
+        });
       }
 
       const totalBytes = session.rawBytes + session.audioBytes;
@@ -2136,13 +2239,28 @@ class RecordingManager {
     const expectedAudioBytes = durationMs / 1000
       * session.audioSampleRate * session.audioChannels * 2;
     const audioPadded = hasAudio && audioStats.size < expectedAudioBytes * 0.98;
+    const timelinePlan = planLosslessTimeline(session.timeline, {
+      frameCount: session.frameCount,
+      fps: session.fps,
+      durationMs
+    });
+    const muxFrames = timelinePlan ? timelinePlan.totalSlots : session.frameCount;
+    const muxDurationMs = timelinePlan ? timelinePlan.totalSlots * 1000 / session.fps : durationMs;
+    const feedStdin = timelinePlan?.needsFeed
+      ? (stream) => feedLosslessFrames(stream, {
+        rawPath: session.rawPath,
+        frameBytes: session.frameBytes,
+        frameCount: session.frameCount,
+        plan: timelinePlan
+      })
+      : null;
     const args = [
       '-y',
       '-f', 'rawvideo',
       '-pixel_format', 'bgra',
       '-video_size', `${session.width}x${session.height}`,
-      '-framerate', effectiveFps.toFixed(6),
-      '-i', session.rawPath
+      '-framerate', timelinePlan ? String(session.fps) : effectiveFps.toFixed(6),
+      '-i', feedStdin ? 'pipe:0' : session.rawPath
     ];
     if (hasAudio) {
       args.push(
@@ -2167,16 +2285,17 @@ class RecordingManager {
       const jobId = `lossless:${session.sessionId}`;
       await ffmpeg.run(args, {
         jobId,
-        totalDurationMs: durationMs,
-        inputBytes: session.rawBytes + (audioStats?.size || 0),
+        totalDurationMs: muxDurationMs,
+        inputBytes: muxFrames * session.frameBytes + (audioStats?.size || 0),
+        feedStdin,
         onProgress: (ratio) => this.emit('recording:convert-progress', {
           phase: 'lossless-finalize',
           ratio
         })
       });
       await ffmpeg.validateMedia(finalizingPath, {
-        expectedDurationMs: durationMs,
-        expectedFrames: session.frameCount,
+        expectedDurationMs: muxDurationMs,
+        expectedFrames: muxFrames,
         requireAudio: hasAudio,
         maxDurationRatio: 1.05,
         jobId
@@ -3554,6 +3673,9 @@ module.exports = {
   writeAtomicScreenshot,
   toBoundedBuffer,
   pruneThumbnailCache,
+  createLosslessTimeline,
+  placeLosslessFrame,
+  planLosslessTimeline,
   MAX_IPC_CHUNK_BYTES,
   MAX_SESSION_QUEUED_BYTES,
   MAX_SCREENSHOT_BYTES,
