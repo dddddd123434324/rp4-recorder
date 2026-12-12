@@ -85,6 +85,8 @@ class CanonicalPathMap extends Map {
   constructor(recordingsDir) {
     super();
     this.recordingsDir = recordingsDir;
+    // File name -> stored keys, so a junction-path lookup does not scan the whole index.
+    this.keysByName = new Map();
   }
 
   key(key) { return canonicalPathKey(key); }
@@ -96,19 +98,46 @@ class CanonicalPathMap extends Map {
     // index intentionally keeps the user-selected display path. Match the same direct
     // child name only when the stored path belongs to that configured directory.
     const name = path.basename(direct);
+    const candidates = this.keysByName?.get(name);
+    if (!candidates) return direct;
     const configured = canonicalPathKey(this.recordingsDir());
-    for (const storedKey of super.keys()) {
-      if (path.basename(storedKey) === name && path.dirname(storedKey) === configured) {
-        return storedKey;
-      }
+    for (const storedKey of candidates) {
+      if (path.dirname(storedKey) === configured) return storedKey;
     }
     return direct;
   }
 
   get(key) { return super.get(this.findKey(key)); }
-  set(key, value) { return super.set(this.key(key), value); }
+
+  set(key, value) {
+    const storedKey = this.key(key);
+    // Map's constructor never calls set here, but guard the index being undefined anyway.
+    if (this.keysByName) {
+      const name = path.basename(storedKey);
+      if (!this.keysByName.has(name)) this.keysByName.set(name, new Set());
+      this.keysByName.get(name).add(storedKey);
+    }
+    return super.set(storedKey, value);
+  }
+
   has(key) { return super.has(this.findKey(key)); }
-  delete(key) { return super.delete(this.findKey(key)); }
+
+  delete(key) {
+    const storedKey = this.findKey(key);
+    const deleted = super.delete(storedKey);
+    if (deleted && this.keysByName) {
+      const name = path.basename(storedKey);
+      const keys = this.keysByName.get(name);
+      keys?.delete(storedKey);
+      if (keys && keys.size === 0) this.keysByName.delete(name);
+    }
+    return deleted;
+  }
+
+  clear() {
+    this.keysByName?.clear();
+    return super.clear();
+  }
 }
 
 async function mapWithConcurrency(items, limit, mapper) {
@@ -418,6 +447,16 @@ async function hashFile(filePath) {
   }
 }
 
+/** Exact device and file ID as decimal strings (64-bit NTFS IDs exceed 2^53). */
+async function fileIdStrings(filePath) {
+  try {
+    const stats = await fs.stat(filePath, { bigint: true });
+    return { dev: stats.dev.toString(), ino: stats.ino.toString() };
+  } catch {
+    return null;
+  }
+}
+
 async function fileIdentity(filePath) {
   const initial = await statFile(filePath);
   if (!initial?.isFile()) return null;
@@ -427,8 +466,9 @@ async function fileIdentity(filePath) {
     ...(Number.isFinite(initial.mtimeMs) ? { mtimeMs: Math.round(initial.mtimeMs) } : {}),
     ...(Number.isFinite(initial.birthtimeMs) ? { birthtimeMs: Math.round(initial.birthtimeMs) } : {})
   };
-  const dev = String(initial.dev);
-  const ino = String(initial.ino);
+  const ids = await fileIdStrings(filePath);
+  if (!ids) return null;
+  const { dev, ino } = ids;
   // NTFS and the supported POSIX filesystems expose a stable file ID. This avoids
   // hashing multi-gigabyte lossless AVI files merely to prove a committed hard-link.
   if (/^\d+$/.test(dev) && /^\d+$/.test(ino) && dev !== '0' && ino !== '0') {
@@ -448,7 +488,8 @@ async function fileMatchesIdentity(filePath, expectedValue) {
   const stats = await statFile(filePath);
   if (!stats?.isFile() || Number(stats.size) !== expected.size) return false;
   if (expected.dev && expected.ino) {
-    return String(stats.dev) === expected.dev && String(stats.ino) === expected.ino
+    const ids = await fileIdStrings(filePath);
+    return Boolean(ids) && ids.dev === expected.dev && ids.ino === expected.ino
       && (expected.mtimeMs == null || Math.round(stats.mtimeMs) === expected.mtimeMs)
       && (expected.birthtimeMs == null || Math.round(stats.birthtimeMs) === expected.birthtimeMs);
   }
@@ -718,7 +759,8 @@ function normalizeArtifactJournal(value) {
 
 /** Opens only a direct regular-file child of an app-owned directory. */
 async function openOwnedRegularFile(ownedDir, filePath, flags, { optional = false } = {}) {
-  const item = await fs.lstat(filePath).catch((error) => {
+  // BigInt stats keep 64-bit NTFS file IDs exact; as Numbers they lose precision.
+  const item = await fs.lstat(filePath, { bigint: true }).catch((error) => {
     if (optional && error?.code === 'ENOENT') return null;
     throw error;
   });
@@ -739,12 +781,13 @@ async function openOwnedRegularFile(ownedDir, filePath, flags, { optional = fals
   const handle = await fs.open(realFile, flags);
   try {
     const stats = await handle.stat();
-    const current = await fs.lstat(filePath);
+    const opened = await handle.stat({ bigint: true });
+    const current = await fs.lstat(filePath, { bigint: true });
     if (!stats.isFile() || !current.isFile() || current.isSymbolicLink()
       || (item.dev && current.dev && item.dev !== current.dev)
       || (item.ino && current.ino && item.ino !== current.ino)
-      || (stats.dev && current.dev && stats.dev !== current.dev)
-      || (stats.ino && current.ino && stats.ino !== current.ino)) {
+      || (opened.dev && current.dev && opened.dev !== current.dev)
+      || (opened.ino && current.ino && opened.ino !== current.ino)) {
       throw new Error('임시 녹화 파일이 검사 중 변경되었습니다.');
     }
     return { handle, stats, filePath: realFile };
@@ -916,6 +959,7 @@ class RecordingManager {
     this.losslessSessions = new Map();
     this.finalizing = new Map();
     this.metadata = new CanonicalPathMap(() => this.settings.recordingsDir);
+    this.contentMatchCache = new Map();
     this.reconciling = false;
     this.recovering = false;
     this.shutdownAbandoned = false;
@@ -1126,7 +1170,23 @@ class RecordingManager {
     if (!meta || typeof meta !== 'object') return { meta: {}, changed: false };
     const expected = normalizeStagedIdentity(meta.fileIdentity);
     if (expected) {
-      if (await fileMatchesIdentity(filePath, expected)) return { meta, changed: false };
+      // Without a file ID (some FAT, exFAT or network volumes) the check hashes the whole
+      // file. Remember a match by size and modification time so listing the folder does
+      // not re-read every recording each time.
+      const cacheKey = expected.sha256 ? `${canonicalPathKey(filePath)}\0${expected.sha256}` : null;
+      const stats = cacheKey ? await statFile(filePath) : null;
+      const cached = cacheKey ? this.contentMatchCache.get(cacheKey) : null;
+      if (cached && stats?.isFile() && cached.size === Number(stats.size)
+        && cached.mtimeMs === stats.mtimeMs) {
+        return { meta, changed: false };
+      }
+      if (await fileMatchesIdentity(filePath, expected)) {
+        if (cacheKey && stats?.isFile()) {
+          this.contentMatchCache.set(cacheKey, { size: Number(stats.size), mtimeMs: stats.mtimeMs });
+        }
+        return { meta, changed: false };
+      }
+      if (cacheKey) this.contentMatchCache.delete(cacheKey);
       this.metadata.delete(filePath);
       return { meta: {}, changed: true };
     }
