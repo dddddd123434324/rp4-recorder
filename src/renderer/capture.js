@@ -413,10 +413,22 @@
       schedule();
     };
 
+    // requestVideoFrameCallback stops firing while the video element is not rendered
+    // (for example a hidden window). A slower timer keeps frames coming in that case;
+    // whichever fires first draws and cancels the other.
+    const backstopMs = Math.max(250, Math.round(3000 / fps));
     const schedule = () => {
       if (stopped) return;
       if (video.requestVideoFrameCallback) {
-        frameHandle = video.requestVideoFrameCallback(draw);
+        const fire = () => {
+          if (video.cancelVideoFrameCallback && frameHandle) video.cancelVideoFrameCallback(frameHandle);
+          window.clearTimeout(timerHandle);
+          frameHandle = 0;
+          timerHandle = 0;
+          draw();
+        };
+        frameHandle = video.requestVideoFrameCallback(fire);
+        timerHandle = window.setTimeout(fire, backstopMs);
       } else {
         timerHandle = window.setTimeout(draw, Math.max(4, Math.round(1000 / fps)));
       }
