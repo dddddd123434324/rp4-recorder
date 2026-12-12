@@ -36,6 +36,9 @@ const MAX_LOSSLESS_AUDIO_QUEUE_BYTES = 8 * 1024 * 1024;
 const MAX_RECORDING_DURATION_MS = 24 * 60 * 60 * 1000;
 const VERIFICATION_CONCURRENCY = 1;
 const VERIFICATION_SHUTDOWN_TIMEOUT_MS = 5000;
+const ACTIVE_RECORDING_WRITE_WINDOW_MS = 5000;
+const MAX_OPTIMIZE_DEFERRAL_MS = 10 * 60 * 1000;
+const OPTIMIZE_DEFERRAL_POLL_MS = 1000;
 const UUID_PATTERN = '[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
 const CONCAT_LIST_PATTERN = new RegExp(
   `^rp4-${UUID_PATTERN}\\.part\\.(?:webm|mp4|mkv)\\.concat-${UUID_PATTERN}\\.txt$`,
@@ -997,6 +1000,29 @@ class RecordingManager {
 
   hasActiveSessions() {
     return this.sessions.size > 0 || this.losslessSessions.size > 0;
+  }
+
+  /** True while a recording has received data in the last few seconds. */
+  isRecordingActively(now = Date.now()) {
+    for (const session of [...this.sessions.values(), ...this.losslessSessions.values()]) {
+      if (!session.failed && Number.isFinite(session.lastWriteAt)
+        && now - session.lastWriteAt < ACTIVE_RECORDING_WRITE_WINDOW_MS) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Holds background optimization while a recording is receiving data, so its decode
+   * and remux do not compete with the live encoder. Bounded so a long clip-mode session
+   * cannot postpone it forever.
+   */
+  async waitForRecordingIdle() {
+    const deadline = Date.now() + MAX_OPTIMIZE_DEFERRAL_MS;
+    while (!this.optimizationCancelled && Date.now() < deadline && this.isRecordingActively()) {
+      await new Promise((resolve) => setTimeout(resolve, OPTIMIZE_DEFERRAL_POLL_MS));
+    }
   }
 
   hasPendingRecordings() {
@@ -2218,6 +2244,7 @@ class RecordingManager {
       else {
         session.rawBytes += chunk.length;
         session.frameCount += 1;
+        session.lastWriteAt = Date.now();
         if (timestampUs != null) {
           if (session.firstFrameTimestampUs == null) session.firstFrameTimestampUs = timestampUs;
           session.lastFrameTimestampUs = timestampUs;
@@ -2626,6 +2653,7 @@ class RecordingManager {
           }
           offset += bytesWritten;
           session.bytes += bytesWritten;
+          session.lastWriteAt = Date.now();
         }
       } catch (error) {
         // Surface the failure instead of continuing to produce a corrupt file.
@@ -3318,6 +3346,8 @@ class RecordingManager {
 
     try {
       while (this.optimizeQueue.length > 0) {
+        await this.waitForRecordingIdle();
+        if (this.optimizationCancelled) break;
         const job = this.optimizeQueue.shift();
         const jobKey = job.key || recordingWorkKey(job.filePath);
         if (this.deletingFiles.has(jobKey)) continue;
