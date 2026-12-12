@@ -247,8 +247,8 @@
       en: 'The configured folder ({requestedDir}) is not a valid absolute path. The save folder was changed permanently to {recordingsDir}.'
     },
     recordingsDirFallbackUnwritable: {
-      ko: '설정된 저장 폴더({requestedDir})를 만들거나 쓸 수 없습니다. 저장 경로를 {recordingsDir}(으)로 영구 변경했습니다.',
-      en: 'The configured folder ({requestedDir}) cannot be created or written. The save folder was changed permanently to {recordingsDir}.'
+      ko: '설정된 저장 폴더({requestedDir})를 지금은 쓸 수 없어 이번에는 {recordingsDir}에 저장합니다. 다음 실행 때 원래 폴더를 다시 확인합니다.',
+      en: 'The configured folder ({requestedDir}) cannot be written right now, so recordings go to {recordingsDir} this time. The original folder is checked again at the next start.'
     },
     recordingsRecovered: {
       ko: '이전에 완료되지 못한 녹화 {count}개를 복구했습니다.',

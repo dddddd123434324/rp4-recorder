@@ -262,6 +262,7 @@ class SettingsStore {
   constructor() {
     this.current = normalize({});
     this.writeChain = Promise.resolve();
+    this.sessionFallback = null;
   }
 
   get value() {
@@ -281,11 +282,20 @@ class SettingsStore {
       { ...staged, recordingsDir: resolved.recordingsDir },
       { recordingsDirFallback: resolved.recordingsDir }
     );
-    if (resolved.fellBack) {
-      // Permanent fallback policy: once the configured path is unusable, persist the
-      // writable replacement immediately instead of changing it accidentally on a later,
-      // unrelated settings update.
+    this.sessionFallback = null;
+    const persistFallback = resolved.fellBack && resolved.fallbackReason === 'invalid';
+    if (persistFallback) {
+      // A path that is not a valid absolute folder will never work, so replace it.
       await this.writeSnapshot(this.current);
+    } else if (resolved.fellBack) {
+      // A folder that only cannot be reached now (a USB or network drive that is not
+      // connected) is kept in the settings file. This run saves to the fallback, and the
+      // next start tries the configured folder again. writeSnapshot keeps unrelated
+      // settings updates from persisting the fallback by accident.
+      this.sessionFallback = {
+        configuredDir: resolved.requestedDir,
+        fallbackDir: resolved.recordingsDir
+      };
     }
 
     return {
@@ -293,7 +303,7 @@ class SettingsStore {
       recordingsDirFellBack: resolved.fellBack,
       recordingsDirFallbackReason: resolved.fallbackReason,
       requestedRecordingsDir: resolved.requestedDir,
-      recordingsDirFallbackPersisted: resolved.fellBack,
+      recordingsDirFallbackPersisted: persistFallback,
       settingsRecovered: Boolean(loaded.recovery),
       settingsBackupPath: loaded.recovery?.backupPath || null,
       settingsRecoveryError: loaded.recovery?.error || null
@@ -306,6 +316,10 @@ class SettingsStore {
       const resolvedPatch = typeof patch === 'function' ? patch(this.current) : patch;
       const safePatch = resolvedPatch && typeof resolvedPatch === 'object' ? resolvedPatch : {};
       const next = normalize({ ...this.current, ...safePatch });
+      // Choosing a folder ends this run's temporary fallback.
+      if (Object.prototype.hasOwnProperty.call(safePatch, 'recordingsDir')) {
+        this.sessionFallback = null;
+      }
       await this.writeSnapshot(next);
       this.current = next;
       return this.current;
@@ -323,7 +337,11 @@ class SettingsStore {
     const target = paths.settingsFile();
     const temporary = `${target}.tmp-${process.pid}-${crypto.randomUUID()}`;
     await fs.mkdir(path.dirname(target), { recursive: true });
-    const serialized = JSON.stringify(snapshot, null, 2);
+    const persisted = this.sessionFallback
+      && snapshot?.recordingsDir === this.sessionFallback.fallbackDir
+      ? { ...snapshot, recordingsDir: this.sessionFallback.configuredDir }
+      : snapshot;
+    const serialized = JSON.stringify(persisted, null, 2);
     if (Buffer.byteLength(serialized, 'utf8') > MAX_SETTINGS_BYTES) {
       throw new Error('설정 크기가 허용 범위를 초과했습니다.');
     }
