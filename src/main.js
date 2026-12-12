@@ -408,6 +408,14 @@ async function bootstrap() {
       });
     }
     const rendererLoaded = mainWindow.rp4Loaded;
+    // End any FFmpeg a crashed previous run left writing, before recovery reads its
+    // staging files. Only processes that are provably this app's FFmpeg are ended.
+    try {
+      await ffmpeg.initPidJournal(path.join(paths.configDir(), 'ffmpeg-processes.json'));
+      await ffmpeg.reapOrphanedProcesses();
+    } catch (error) {
+      process.stderr.write(`ffmpeg orphan cleanup failed: ${error?.stack || error}\n`);
+    }
     // Start recovery immediately after the window begins loading.  Recording start IPC is
     // already registered, so RecordingManager's mutation gate owns the recovery slot
     // before the renderer can become interactive, while first paint still proceeds.
@@ -416,9 +424,9 @@ async function bootstrap() {
     hotkeys.register(settings.value.hotkeys);
 
     await rendererLoaded;
-    // The window becomes interactive before media probing/recovery finishes.  Starts wait
-    // behind RecordingManager's mutation gate so a live staging file cannot be mistaken
-    // for a crash leftover while this work is in progress.
+    // The window becomes interactive before media probing/recovery finishes.  A new
+    // recording may start beside the startup sweep, which only touches temp files older
+    // than a minute and skips active ones; stopping still waits for the recovery.
     const { sweep, reconciliation } = await startupRecovery;
     void recordings.resumePendingMediaJobs().catch((error) => {
       process.stderr.write(`resume media jobs failed: ${error?.stack || error}\n`);

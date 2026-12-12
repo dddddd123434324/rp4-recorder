@@ -1,6 +1,6 @@
 'use strict';
 
-const { spawn } = require('node:child_process');
+const { spawn, execFile } = require('node:child_process');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -99,6 +99,151 @@ function withInputProtocolWhitelist(args) {
   return result;
 }
 
+/*
+ * FFmpeg is not tied to the app's lifetime: after a crash or a forced exit it can keep
+ * writing a staging file that the next launch's recovery then touches. Each running job
+ * is listed in a small journal in userData. At the next launch, a listed process that is
+ * still alive is ended only if it is provably the same bundled FFmpeg binary and, where
+ * the platform reports it, was started no later than the journal says. A reused process
+ * id therefore never ends an unrelated program.
+ */
+const journalEntries = new Map();
+let pidJournalPath = null;
+let previousJournal = null;
+let journalChain = Promise.resolve();
+const MAX_JOURNAL_BYTES = 256 * 1024;
+const REAP_START_TOLERANCE_MS = 5000;
+
+function scheduleJournalWrite() {
+  if (!pidJournalPath) return journalChain;
+  const target = pidJournalPath;
+  const body = JSON.stringify({
+    version: 1,
+    ownerPid: process.pid,
+    executable: resolveExecutable(),
+    processes: [...journalEntries.values()]
+  });
+  journalChain = journalChain.then(async () => {
+    const tmp = `${target}.${crypto.randomUUID()}.tmp`;
+    try {
+      await fs.writeFile(tmp, body, { encoding: 'utf8', flag: 'wx' });
+      await fs.rename(tmp, target);
+    } catch {
+      await fs.rm(tmp, { force: true }).catch(() => {});
+    }
+  }).catch(() => {});
+  return journalChain;
+}
+
+/** Reads the last run's journal, then starts journaling this run's jobs to the same file. */
+async function initPidJournal(filePath) {
+  previousJournal = null;
+  try {
+    const stats = await fs.stat(filePath);
+    if (stats.isFile() && stats.size <= MAX_JOURNAL_BYTES) {
+      previousJournal = JSON.parse(await fs.readFile(filePath, 'utf8'));
+    }
+  } catch {
+    previousJournal = null;
+  }
+  pidJournalPath = filePath;
+  await scheduleJournalWrite();
+}
+
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+function execFileText(file, args, timeoutMs = 5000) {
+  return new Promise((resolve) => {
+    execFile(file, args, { windowsHide: true, timeout: timeoutMs, maxBuffer: 64 * 1024 },
+      (error, stdout) => resolve(error ? null : String(stdout || '')));
+  });
+}
+
+/** Executable path and start time of a process, or nulls where the platform can't say. */
+async function inspectProcess(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return { executablePath: null, createdAtMs: null };
+  if (process.platform === 'win32') {
+    const script = `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}"; `
+      + 'if ($p) { [pscustomobject]@{ path = $p.ExecutablePath; '
+      + "created = $p.CreationDate.ToUniversalTime().ToString('o') } | ConvertTo-Json -Compress }";
+    const text = await execFileText('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script]);
+    try {
+      const parsed = JSON.parse(text || 'null');
+      const createdAtMs = Date.parse(parsed?.created);
+      return {
+        executablePath: typeof parsed?.path === 'string' ? parsed.path : null,
+        createdAtMs: Number.isFinite(createdAtMs) ? createdAtMs : null
+      };
+    } catch {
+      return { executablePath: null, createdAtMs: null };
+    }
+  }
+  if (process.platform === 'linux') {
+    const executablePath = await fs.readlink(`/proc/${pid}/exe`).catch(() => null);
+    let createdAtMs = null;
+    try {
+      const stat = await fs.readFile(`/proc/${pid}/stat`, 'utf8');
+      const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      const startTicks = Number(fields[19]);
+      const btimeLine = (await fs.readFile('/proc/stat', 'utf8')).split('\n').find((line) => line.startsWith('btime '));
+      const btime = Number(btimeLine?.split(' ')[1]);
+      if (Number.isFinite(startTicks) && Number.isFinite(btime)) createdAtMs = (btime + startTicks / 100) * 1000;
+    } catch {
+      createdAtMs = null;
+    }
+    return { executablePath, createdAtMs };
+  }
+  const text = await execFileText('ps', ['-o', 'comm=', '-p', String(pid)]);
+  return { executablePath: text ? text.trim() || null : null, createdAtMs: null };
+}
+
+function samePath(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  const normalize = (value) => {
+    const resolved = path.resolve(value);
+    return process.platform === 'win32' || process.platform === 'darwin' ? resolved.toLowerCase() : resolved;
+  };
+  return normalize(a) === normalize(b);
+}
+
+/** Ends FFmpeg processes the previous run left behind. Returns how many were ended. */
+async function reapOrphanedProcesses({ journal = previousJournal, inspect = inspectProcess } = {}) {
+  previousJournal = null;
+  if (!journal || typeof journal !== 'object' || !Array.isArray(journal.processes)) return 0;
+  const executable = resolveExecutable();
+  // The journal's binary must be this app's binary; anything else is left alone.
+  if (!samePath(journal.executable, executable)) return 0;
+  if (journal.ownerPid !== process.pid && processAlive(journal.ownerPid)) {
+    // Its owner may still be running (single-instance lock aside, e.g. a dev run).
+    const owner = await inspect(journal.ownerPid);
+    if (owner.executablePath && owner.executablePath === process.execPath) return 0;
+  }
+  let ended = 0;
+  for (const entry of journal.processes.slice(0, 256)) {
+    const pid = Number(entry?.pid);
+    const startedAt = Number(entry?.startedAt);
+    if (!processAlive(pid) || pid === process.pid || !Number.isFinite(startedAt)) continue;
+    const info = await inspect(pid);
+    if (!samePath(info.executablePath, executable)) continue;
+    if (info.createdAtMs != null && info.createdAtMs > startedAt + REAP_START_TOLERANCE_MS) continue;
+    try {
+      process.kill(pid, 'SIGKILL');
+      ended += 1;
+    } catch {
+      // Already gone or not ours to end.
+    }
+  }
+  return ended;
+}
+
 function lowerProcessPriority(pid) {
   if (!pid) return;
   try {
@@ -175,6 +320,10 @@ function run(args, {
       stdio: [typeof feedStdin === 'function' ? 'pipe' : 'ignore', 'pipe', 'pipe']
     });
     if (isBackgroundJob(jobId)) lowerProcessPriority(child.pid);
+    if (child.pid) {
+      journalEntries.set(id, { pid: child.pid, startedAt: Date.now() });
+      void scheduleJournalWrite();
+    }
 
     let cancelled = false;
     let timedOut = false;
@@ -226,6 +375,9 @@ function run(args, {
     };
     const unregister = () => {
       if (activeJobs.get(id) === job) activeJobs.delete(id);
+      if (journalEntries.get(id)?.pid === child.pid && journalEntries.delete(id)) {
+        void scheduleJournalWrite();
+      }
     };
 
     child.stdout.setEncoding('utf8');
@@ -764,6 +916,9 @@ module.exports = {
   cancel,
   cancelAll,
   hasActiveJobs,
+  initPidJournal,
+  reapOrphanedProcesses,
+  inspectProcess,
   validateMedia,
   createThumbnail,
   remuxArguments,
