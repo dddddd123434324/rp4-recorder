@@ -47,6 +47,25 @@ function acceleratorSignature(accelerator = '') {
   return [...modifiers, ...keys].join('+');
 }
 
+/**
+ * A global shortcut is taken from every application, so a plain letter, digit or
+ * punctuation key needs Ctrl, Alt or Win. Function, media and Print Screen keys may
+ * stand alone, matching what the settings screen accepts.
+ */
+function isAllowedGlobalAccelerator(accelerator = '') {
+  const signature = acceleratorSignature(accelerator);
+  if (!signature) return false;
+  const parts = signature.split('+');
+  const key = parts[parts.length - 1];
+  const hasPrimaryModifier = parts.some((part) => (
+    part === 'commandorcontrol' || part === 'alt' || part === 'super' || part === 'meta'
+  ));
+  const standalone = /^f([1-9]|1[0-9]|2[0-4])$/.test(key)
+    || /^(media|volume)/.test(key)
+    || key === 'printscreen';
+  return hasPrimaryModifier || standalone;
+}
+
 class HotkeyManager {
   constructor({ onTrigger }) {
     this.onTrigger = onTrigger;
@@ -64,6 +83,11 @@ class HotkeyManager {
 
       if (!accelerator) {
         this.registrations[action] = { registered: false, reason: 'disabled' };
+        continue;
+      }
+
+      if (!isAllowedGlobalAccelerator(accelerator)) {
+        this.registrations[action] = { registered: false, reason: 'needs-modifier' };
         continue;
       }
 
@@ -117,4 +141,9 @@ class HotkeyManager {
   }
 }
 
-module.exports = { HotkeyManager, getAcceleratorCandidates, acceleratorSignature };
+module.exports = {
+  HotkeyManager,
+  getAcceleratorCandidates,
+  acceleratorSignature,
+  isAllowedGlobalAccelerator
+};

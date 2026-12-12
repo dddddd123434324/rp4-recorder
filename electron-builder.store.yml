@@ -12,6 +12,15 @@ asarUnpack:
 
 afterPack: scripts/after-pack.js
 
+# Turn off Electron features a packaged recorder never uses, so the signed app cannot be
+# reused as a general Node runtime and only runs its own integrity-checked app.asar.
+electronFuses:
+  runAsNode: false
+  enableNodeOptionsEnvironmentVariable: false
+  enableNodeCliInspectArguments: false
+  enableEmbeddedAsarIntegrityValidation: true
+  onlyLoadAppFromAsar: true
+
 directories:
   output: dist-store
   buildResources: build

@@ -22,9 +22,30 @@ function sleep(ms) {
  * Blocks in-app navigation and popups. Nothing in this app should ever leave its own
  * pages, and external links belong in the user's browser.
  */
+const EXTERNAL_LINK_HOST = 'github.com';
+const EXTERNAL_LINK_PATH_PREFIX = '/dddddd123434324/rp4-recorder';
+
+/**
+ * The app only links to its own repository (privacy notice, licenses, source). Any
+ * other address, even an https one, is refused rather than handed to the browser.
+ */
+function isAllowedExternalUrl(value) {
+  let url;
+  try {
+    url = new URL(String(value));
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'https:' || url.hostname !== EXTERNAL_LINK_HOST) return false;
+  if (url.username || url.password || url.port) return false;
+  const pathname = url.pathname.toLowerCase();
+  return pathname === EXTERNAL_LINK_PATH_PREFIX
+    || pathname.startsWith(`${EXTERNAL_LINK_PATH_PREFIX}/`);
+}
+
 function hardenWebContents(contents) {
   contents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:\/\//i.test(url)) {
+    if (isAllowedExternalUrl(url)) {
       void shell.openExternal(url).catch((error) => {
         process.stderr.write(`open external URL failed: ${error?.stack || error}\n`);
       });
@@ -85,6 +106,7 @@ function createMainWindow({
       preload: path.join(SRC_DIR, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
       // Area and window capture crop frames inside the renderer. Chromium throttles
       // timers and rendering for hidden windows, which would stall capture the moment the
       // user alt-tabs away, which would break background window and area recording.
@@ -483,6 +505,7 @@ function selectDesktopArea({ isSmoke } = {}) {
         preload: path.join(SRC_DIR, 'preload-area.js'),
         contextIsolation: true,
         nodeIntegration: false,
+        sandbox: true,
         backgroundThrottling: false
       }
     });
@@ -545,6 +568,7 @@ module.exports = {
   createTray,
   showMainWindow,
   hardenWebContents,
+  isAllowedExternalUrl,
   attachSessionEndHandlers,
   drainRecordings,
   confirmCloseWhileRecording,

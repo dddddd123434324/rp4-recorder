@@ -30,6 +30,8 @@ const READY_TIMEOUT_MS = 20000;
 // instead of rewriting the script and relaunching PowerShell on every 500 ms crop poll.
 const MAX_HOST_START_FAILURES = 3;
 const HOST_RETRY_BASE_MS = 2000;
+const STALE_HOST_SCRIPT_AGE_MS = 60_000;
+const HOST_SCRIPT_NAME_PATTERN = /^rp4-window-crop-host-[0-9a-f-]{36}\.ps1$/i;
 const REQUEST_TIMEOUT_MS = 4000;
 
 const HOST_SCRIPT = `
@@ -234,7 +236,34 @@ class WindowCropService {
     return this.startFailures >= MAX_HOST_START_FAILURES;
   }
 
+  /**
+   * Removes helper scripts that a crash or forced exit left behind. Only one RP4
+   * instance runs at a time, so any older copy is no longer in use.
+   */
+  async removeStaleHostScripts() {
+    if (this.staleScriptsRemoved) return;
+    this.staleScriptsRemoved = true;
+    let entries;
+    try {
+      entries = await fs.readdir(paths.configDir(), { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const cutoff = Date.now() - STALE_HOST_SCRIPT_AGE_MS;
+    for (const entry of entries) {
+      if (!entry.isFile() || !HOST_SCRIPT_NAME_PATTERN.test(entry.name)) continue;
+      const filePath = path.join(paths.configDir(), entry.name);
+      try {
+        const stats = await fs.stat(filePath);
+        if (stats.mtimeMs < cutoff) await fs.rm(filePath, { force: true });
+      } catch {
+        // Best effort: a leftover script is harmless, only untidy.
+      }
+    }
+  }
+
   async hostScriptPath() {
+    await this.removeStaleHostScripts();
     const target = path.join(paths.configDir(), `rp4-window-crop-host-${crypto.randomUUID()}.ps1`);
     await fs.mkdir(path.dirname(target), { recursive: true });
     const handle = await fs.open(target, 'wx');

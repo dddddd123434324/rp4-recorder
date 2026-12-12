@@ -36,7 +36,23 @@ const MAX_LOSSLESS_AUDIO_QUEUE_BYTES = 8 * 1024 * 1024;
 const MAX_RECORDING_DURATION_MS = 24 * 60 * 60 * 1000;
 const VERIFICATION_CONCURRENCY = 1;
 const VERIFICATION_SHUTDOWN_TIMEOUT_MS = 5000;
+const ACTIVE_RECORDING_WRITE_WINDOW_MS = 5000;
+const MAX_OPTIMIZE_DEFERRAL_MS = 10 * 60 * 1000;
+const OPTIMIZE_DEFERRAL_POLL_MS = 1000;
 const UUID_PATTERN = '[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
+// Each running app instance lists the temp files it owns in rp4-owner-<instance>.json and
+// refreshes it while it records. Another instance (a second install sharing the folder)
+// never touches files a live owner lists, and files a dead owner listed are recovered at
+// once instead of waiting for the next launch's age threshold.
+const OWNER_FILE_PATTERN = new RegExp(`^rp4-owner-(${UUID_PATTERN})\\.json$`, 'i');
+const OWNER_TMP_PATTERN = new RegExp(`^rp4-owner-(${UUID_PATTERN})\\.json\\.(${UUID_PATTERN})\\.tmp$`, 'i');
+const OWNER_HEARTBEAT_MS = 5000;
+const OWNER_STALE_MS = 30 * 1000;
+const MAX_OWNER_FILE_BYTES = 1024 * 1024;
+const CONCAT_LIST_PATTERN = new RegExp(
+  `^rp4-${UUID_PATTERN}\\.part\\.(?:webm|mp4|mkv)\\.concat-${UUID_PATTERN}\\.txt$`,
+  'i'
+);
 const OPTIMIZING_FILE_PATTERN = new RegExp(
   `^(.*\\.mp4)\\.optimizing-(${UUID_PATTERN})\\.mp4$`,
   'i'
@@ -81,6 +97,8 @@ class CanonicalPathMap extends Map {
   constructor(recordingsDir) {
     super();
     this.recordingsDir = recordingsDir;
+    // File name -> stored keys, so a junction-path lookup does not scan the whole index.
+    this.keysByName = new Map();
   }
 
   key(key) { return canonicalPathKey(key); }
@@ -92,19 +110,46 @@ class CanonicalPathMap extends Map {
     // index intentionally keeps the user-selected display path. Match the same direct
     // child name only when the stored path belongs to that configured directory.
     const name = path.basename(direct);
+    const candidates = this.keysByName?.get(name);
+    if (!candidates) return direct;
     const configured = canonicalPathKey(this.recordingsDir());
-    for (const storedKey of super.keys()) {
-      if (path.basename(storedKey) === name && path.dirname(storedKey) === configured) {
-        return storedKey;
-      }
+    for (const storedKey of candidates) {
+      if (path.dirname(storedKey) === configured) return storedKey;
     }
     return direct;
   }
 
   get(key) { return super.get(this.findKey(key)); }
-  set(key, value) { return super.set(this.key(key), value); }
+
+  set(key, value) {
+    const storedKey = this.key(key);
+    // Map's constructor never calls set here, but guard the index being undefined anyway.
+    if (this.keysByName) {
+      const name = path.basename(storedKey);
+      if (!this.keysByName.has(name)) this.keysByName.set(name, new Set());
+      this.keysByName.get(name).add(storedKey);
+    }
+    return super.set(storedKey, value);
+  }
+
   has(key) { return super.has(this.findKey(key)); }
-  delete(key) { return super.delete(this.findKey(key)); }
+
+  delete(key) {
+    const storedKey = this.findKey(key);
+    const deleted = super.delete(storedKey);
+    if (deleted && this.keysByName) {
+      const name = path.basename(storedKey);
+      const keys = this.keysByName.get(name);
+      keys?.delete(storedKey);
+      if (keys && keys.size === 0) this.keysByName.delete(name);
+    }
+    return deleted;
+  }
+
+  clear() {
+    this.keysByName?.clear();
+    return super.clear();
+  }
 }
 
 async function mapWithConcurrency(items, limit, mapper) {
@@ -241,6 +286,16 @@ function normalizeRecordingMeta(value = {}) {
   for (const [key, [min, max, integer]] of Object.entries(numbers)) {
     const normalized = boundedNumber(source[key], min, max, { integer });
     if (normalized !== undefined) output[key] = normalized;
+  }
+  // Where each clip epoch's overlapped tail is cut at the join (ms in that epoch's own
+  // timeline). null means keep the whole epoch.
+  if (Array.isArray(source.segmentOutpointsMs) && source.segmentOutpointsMs.length <= 1025) {
+    // Out-of-range values are dropped, not clamped: a clamped cut point would cut a
+    // segment somewhere the renderer never asked for.
+    const outpoints = source.segmentOutpointsMs.map((item) => (
+      Number.isInteger(item) && item >= 1 && item <= 24 * 60 * 60 * 1000 ? item : null
+    ));
+    if (outpoints.some((item) => item !== null)) output.segmentOutpointsMs = outpoints;
   }
   for (const key of [
     'clip',
@@ -414,6 +469,16 @@ async function hashFile(filePath) {
   }
 }
 
+/** Exact device and file ID as decimal strings (64-bit NTFS IDs exceed 2^53). */
+async function fileIdStrings(filePath) {
+  try {
+    const stats = await fs.stat(filePath, { bigint: true });
+    return { dev: stats.dev.toString(), ino: stats.ino.toString() };
+  } catch {
+    return null;
+  }
+}
+
 async function fileIdentity(filePath) {
   const initial = await statFile(filePath);
   if (!initial?.isFile()) return null;
@@ -423,8 +488,9 @@ async function fileIdentity(filePath) {
     ...(Number.isFinite(initial.mtimeMs) ? { mtimeMs: Math.round(initial.mtimeMs) } : {}),
     ...(Number.isFinite(initial.birthtimeMs) ? { birthtimeMs: Math.round(initial.birthtimeMs) } : {})
   };
-  const dev = String(initial.dev);
-  const ino = String(initial.ino);
+  const ids = await fileIdStrings(filePath);
+  if (!ids) return null;
+  const { dev, ino } = ids;
   // NTFS and the supported POSIX filesystems expose a stable file ID. This avoids
   // hashing multi-gigabyte lossless AVI files merely to prove a committed hard-link.
   if (/^\d+$/.test(dev) && /^\d+$/.test(ino) && dev !== '0' && ino !== '0') {
@@ -444,7 +510,8 @@ async function fileMatchesIdentity(filePath, expectedValue) {
   const stats = await statFile(filePath);
   if (!stats?.isFile() || Number(stats.size) !== expected.size) return false;
   if (expected.dev && expected.ino) {
-    return String(stats.dev) === expected.dev && String(stats.ino) === expected.ino
+    const ids = await fileIdStrings(filePath);
+    return Boolean(ids) && ids.dev === expected.dev && ids.ino === expected.ino
       && (expected.mtimeMs == null || Math.round(stats.mtimeMs) === expected.mtimeMs)
       && (expected.birthtimeMs == null || Math.round(stats.birthtimeMs) === expected.birthtimeMs);
   }
@@ -461,6 +528,14 @@ async function contentIdentity(filePath) {
   if (!final?.isFile() || Number(final.size) !== Number(initial.size)
     || Math.round(final.mtimeMs) !== Math.round(initial.mtimeMs)) return null;
   return { size: Number(initial.size), sha256 };
+}
+
+/**
+ * The content identity already known from a file identity: set only when the file
+ * system has no stable file ID and the identity therefore carries a SHA-256.
+ */
+function contentIdentityFromFileIdentity(identity) {
+  return identity?.sha256 ? { size: identity.size, sha256: identity.sha256 } : null;
 }
 
 async function fileMatchesContentIdentity(filePath, expectedValue) {
@@ -705,8 +780,23 @@ function normalizeArtifactJournal(value) {
 }
 
 /** Opens only a direct regular-file child of an app-owned directory. */
+/**
+ * Whether a process with this id exists. A reused id only makes an owner look alive,
+ * which keeps its files protected until the owner file goes stale; it never deletes.
+ */
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
 async function openOwnedRegularFile(ownedDir, filePath, flags, { optional = false } = {}) {
-  const item = await fs.lstat(filePath).catch((error) => {
+  // BigInt stats keep 64-bit NTFS file IDs exact; as Numbers they lose precision.
+  const item = await fs.lstat(filePath, { bigint: true }).catch((error) => {
     if (optional && error?.code === 'ENOENT') return null;
     throw error;
   });
@@ -727,12 +817,13 @@ async function openOwnedRegularFile(ownedDir, filePath, flags, { optional = fals
   const handle = await fs.open(realFile, flags);
   try {
     const stats = await handle.stat();
-    const current = await fs.lstat(filePath);
+    const opened = await handle.stat({ bigint: true });
+    const current = await fs.lstat(filePath, { bigint: true });
     if (!stats.isFile() || !current.isFile() || current.isSymbolicLink()
       || (item.dev && current.dev && item.dev !== current.dev)
       || (item.ino && current.ino && item.ino !== current.ino)
-      || (stats.dev && current.dev && stats.dev !== current.dev)
-      || (stats.ino && current.ino && stats.ino !== current.ino)) {
+      || (opened.dev && current.dev && opened.dev !== current.dev)
+      || (opened.ino && current.ino && opened.ino !== current.ino)) {
       throw new Error('임시 녹화 파일이 검사 중 변경되었습니다.');
     }
     return { handle, stats, filePath: realFile };
@@ -904,6 +995,7 @@ class RecordingManager {
     this.losslessSessions = new Map();
     this.finalizing = new Map();
     this.metadata = new CanonicalPathMap(() => this.settings.recordingsDir);
+    this.contentMatchCache = new Map();
     this.reconciling = false;
     this.recovering = false;
     this.shutdownAbandoned = false;
@@ -931,6 +1023,17 @@ class RecordingManager {
     // the long-running recording/FFmpeg work remains asynchronous.
     this.fileMutationChain = Promise.resolve();
     this.startupRecoveryPromise = null;
+    // While the startup recovery holds the file-mutation gate, a new recording may start
+    // beside it: the startup sweep only touches temp files older than
+    // STARTUP_RECOVERY_MIN_AGE_MS and skips active session paths, so a fresh staging file
+    // is never a candidate. The recovery waits for these reservations before it releases
+    // the gate, so everything queued after it still runs strictly in order.
+    this.startupRecoveryActive = false;
+    this.recoveryBypassChain = Promise.resolve();
+    this.instanceId = crypto.randomUUID();
+    this.ownerFiles = new Set();
+    this.ownerTimer = null;
+    this.ownerChain = Promise.resolve();
     this.moveFile = move;
     this.maxSessionQueuedBytes = Math.max(1, Number(maxSessionQueuedBytes) || MAX_SESSION_QUEUED_BYTES);
   }
@@ -941,6 +1044,29 @@ class RecordingManager {
 
   hasActiveSessions() {
     return this.sessions.size > 0 || this.losslessSessions.size > 0;
+  }
+
+  /** True while a recording has received data in the last few seconds. */
+  isRecordingActively(now = Date.now()) {
+    for (const session of [...this.sessions.values(), ...this.losslessSessions.values()]) {
+      if (!session.failed && Number.isFinite(session.lastWriteAt)
+        && now - session.lastWriteAt < ACTIVE_RECORDING_WRITE_WINDOW_MS) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Holds background optimization while a recording is receiving data, so its decode
+   * and remux do not compete with the live encoder. Bounded so a long clip-mode session
+   * cannot postpone it forever.
+   */
+  async waitForRecordingIdle() {
+    const deadline = Date.now() + MAX_OPTIMIZE_DEFERRAL_MS;
+    while (!this.optimizationCancelled && Date.now() < deadline && this.isRecordingActively()) {
+      await new Promise((resolve) => setTimeout(resolve, OPTIMIZE_DEFERRAL_POLL_MS));
+    }
   }
 
   hasPendingRecordings() {
@@ -962,6 +1088,136 @@ class RecordingManager {
     const result = this.fileMutationChain.then(task, task);
     this.fileMutationChain = result.catch(() => {});
     return result;
+  }
+
+  /**
+   * Reserve a new recording. During the startup recovery the reservation runs beside the
+   * sweep instead of waiting minutes for a large recovery to finish (see constructor).
+   * The flag check and the enqueue happen synchronously so the recovery cannot release
+   * the gate between them.
+   */
+  runStartReservation(task) {
+    if (!this.startupRecoveryActive) return this.runFileMutation(task);
+    const result = this.recoveryBypassChain.then(task, task);
+    this.recoveryBypassChain = result.catch(() => {});
+    return result;
+  }
+
+  /** Raw active temp paths grouped by their directory. */
+  activeTempPathsByDir() {
+    const groups = new Map();
+    const add = (filePath) => {
+      const dir = path.dirname(filePath);
+      const key = canonicalPathKey(dir);
+      if (!groups.has(key)) groups.set(key, { dir, names: new Set() });
+      groups.get(key).names.add(path.basename(filePath));
+    };
+    for (const session of this.sessions.values()) this.sessionTempPaths(session).forEach(add);
+    for (const session of this.losslessSessions.values()) this.sessionTempPaths(session).forEach(add);
+    for (const entry of this.finalizing.values()) (entry.paths || []).forEach(add);
+    return groups;
+  }
+
+  /** Refresh the owner files now, and keep refreshing while anything is active. */
+  touchOwnerHeartbeat() {
+    if (!this.ownerTimer && !this.shutdownAbandoned) {
+      this.ownerTimer = setInterval(() => this.touchOwnerHeartbeat(), OWNER_HEARTBEAT_MS);
+      this.ownerTimer.unref?.();
+    }
+    this.ownerChain = this.ownerChain.then(() => this.writeOwnerFiles()).catch(() => {});
+    return this.ownerChain;
+  }
+
+  async writeOwnerFiles() {
+    const groups = this.activeTempPathsByDir();
+    const written = new Set();
+    for (const { dir, names } of groups.values()) {
+      if (path.basename(dir).toLowerCase() !== path.basename(paths.tempDirFor('x')).toLowerCase()) continue;
+      const ownerPath = path.join(dir, `rp4-owner-${this.instanceId}.json`);
+      const tmpPath = `${ownerPath}.${crypto.randomUUID()}.tmp`;
+      const body = JSON.stringify({
+        version: 1,
+        instanceId: this.instanceId,
+        pid: process.pid,
+        updatedAt: new Date().toISOString(),
+        names: [...names]
+      });
+      try {
+        await fs.writeFile(tmpPath, body, { encoding: 'utf8', flag: 'wx' });
+        await retryTransient(() => fs.rename(tmpPath, ownerPath));
+        written.add(ownerPath);
+      } catch {
+        await fs.rm(tmpPath, { force: true }).catch(() => {});
+        // Keep the previous owner file, if any; it still protects the older names.
+        if (this.ownerFiles.has(ownerPath)) written.add(ownerPath);
+      }
+    }
+    for (const stale of this.ownerFiles) {
+      if (!written.has(stale)) await fs.rm(stale, { force: true }).catch(() => {});
+    }
+    this.ownerFiles = written;
+    if (!groups.size && this.ownerTimer) {
+      clearInterval(this.ownerTimer);
+      this.ownerTimer = null;
+    }
+  }
+
+  async stopOwnerHeartbeat() {
+    if (this.ownerTimer) clearInterval(this.ownerTimer);
+    this.ownerTimer = null;
+    await this.ownerChain.catch(() => {});
+    for (const ownerPath of this.ownerFiles) await fs.rm(ownerPath, { force: true }).catch(() => {});
+    this.ownerFiles = new Set();
+  }
+
+  /**
+   * Reads other instances' owner files in the temp dir. Names a live owner lists are
+   * protected; names a dead owner listed are known orphans that need no age wait.
+   */
+  async readTempOwnership(tempDir, entries) {
+    const protectedNames = new Set();
+    const orphanNames = new Set();
+    const deadOwners = [];
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const fullPath = path.join(tempDir, entry.name);
+      if (OWNER_TMP_PATTERN.test(entry.name)) {
+        const stats = await statFile(fullPath);
+        if (stats && Date.now() - stats.mtimeMs > OWNER_STALE_MS) {
+          await fs.rm(fullPath, { force: true }).catch(() => {});
+        }
+        continue;
+      }
+      const match = OWNER_FILE_PATTERN.exec(entry.name);
+      if (!match || match[1].toLowerCase() === this.instanceId.toLowerCase()) continue;
+      let data;
+      let stats;
+      try {
+        stats = await statFile(fullPath);
+        const opened = await openOwnedRegularFile(tempDir, fullPath, 'r');
+        try {
+          if (opened.stats.size > BigInt(MAX_OWNER_FILE_BYTES)) continue;
+          data = JSON.parse(await opened.handle.readFile('utf8'));
+        } finally {
+          await opened.handle.close().catch(() => {});
+        }
+      } catch {
+        // Unreadable: treat its files like any unlisted file (age rule only).
+        continue;
+      }
+      if (!stats || !data || typeof data !== 'object') continue;
+      const names = (Array.isArray(data.names) ? data.names : [])
+        .filter((name) => typeof name === 'string' && name.startsWith('rp4-')
+          && path.basename(name) === name)
+        .slice(0, 10000)
+        .map((name) => name.toLowerCase());
+      const fresh = Date.now() - stats.mtimeMs < OWNER_STALE_MS;
+      const alive = fresh && processAlive(data.pid);
+      for (const name of names) (alive ? protectedNames : orphanNames).add(name);
+      if (!alive) deadOwners.push({ filePath: fullPath, names });
+    }
+    for (const name of protectedNames) orphanNames.delete(name);
+    return { protectedNames, orphanNames, deadOwners };
   }
 
   sessionTempPaths(session) {
@@ -1005,12 +1261,18 @@ class RecordingManager {
   async recoverAtStartup() {
     if (this.startupRecoveryPromise) return this.startupRecoveryPromise;
     this.startupRecoveryPromise = this.runFileMutation(async () => {
-      const sweep = await this.sweepTempDir({
-        maxAgeMs: STARTUP_RECOVERY_MIN_AGE_MS,
-        _exclusive: true
-      });
-      const reconciliation = await this.reconcileRecordingsDir({ _exclusive: true });
-      return { sweep, reconciliation };
+      this.startupRecoveryActive = true;
+      try {
+        const sweep = await this.sweepTempDir({
+          maxAgeMs: STARTUP_RECOVERY_MIN_AGE_MS,
+          _exclusive: true
+        });
+        const reconciliation = await this.reconcileRecordingsDir({ _exclusive: true });
+        return { sweep, reconciliation };
+      } finally {
+        this.startupRecoveryActive = false;
+        await this.recoveryBypassChain.catch(() => {});
+      }
     });
     return this.startupRecoveryPromise;
   }
@@ -1114,7 +1376,23 @@ class RecordingManager {
     if (!meta || typeof meta !== 'object') return { meta: {}, changed: false };
     const expected = normalizeStagedIdentity(meta.fileIdentity);
     if (expected) {
-      if (await fileMatchesIdentity(filePath, expected)) return { meta, changed: false };
+      // Without a file ID (some FAT, exFAT or network volumes) the check hashes the whole
+      // file. Remember a match by size and modification time so listing the folder does
+      // not re-read every recording each time.
+      const cacheKey = expected.sha256 ? `${canonicalPathKey(filePath)}\0${expected.sha256}` : null;
+      const stats = cacheKey ? await statFile(filePath) : null;
+      const cached = cacheKey ? this.contentMatchCache.get(cacheKey) : null;
+      if (cached && stats?.isFile() && cached.size === Number(stats.size)
+        && cached.mtimeMs === stats.mtimeMs) {
+        return { meta, changed: false };
+      }
+      if (await fileMatchesIdentity(filePath, expected)) {
+        if (cacheKey && stats?.isFile()) {
+          this.contentMatchCache.set(cacheKey, { size: Number(stats.size), mtimeMs: stats.mtimeMs });
+        }
+        return { meta, changed: false };
+      }
+      if (cacheKey) this.contentMatchCache.delete(cacheKey);
       this.metadata.delete(filePath);
       return { meta: {}, changed: true };
     }
@@ -1410,6 +1688,28 @@ class RecordingManager {
     const recovered = [...artifactRecovery.recovered];
     const failed = [...artifactRecovery.failed];
     let removed = 0;
+    const ownership = await this.readTempOwnership(tempDir, entries);
+    const ownedElsewhere = (filePath) => ownership.protectedNames.has(path.basename(filePath).toLowerCase());
+    const tooYoung = (filePath, stats) => !ownership.orphanNames.has(path.basename(filePath).toLowerCase())
+      && maxAgeMs > 0 && Date.now() - stats.mtimeMs < maxAgeMs;
+
+    // Clip concatenation writes a small FFmpeg list file beside its output and removes
+    // it when FFmpeg ends. A crash in between leaves the list behind; it holds only the
+    // segment paths and is never needed again.
+    for (const entry of entries) {
+      if (!entry.isFile() || !CONCAT_LIST_PATTERN.test(entry.name)) continue;
+      const fullPath = path.join(tempDir, entry.name);
+      const outputPath = fullPath.replace(/\.concat-[0-9a-f-]{36}\.txt$/i, '');
+      if (this.isActiveTempPath(outputPath) || ownedElsewhere(outputPath) || ownedElsewhere(fullPath)) continue;
+      const stats = await statFile(fullPath);
+      if (!stats || tooYoung(fullPath, stats)) continue;
+      try {
+        await fs.rm(fullPath, { force: true });
+        removed += 1;
+      } catch {
+        // Harmless leftover; the next startup tries again.
+      }
+    }
 
     // A crash can leave FFmpeg's same-volume staging AVI behind. If its raw manifest
     // still exists, the lossless recovery pass below rebuilds it deterministically.
@@ -1419,12 +1719,12 @@ class RecordingManager {
       if (!match || !entry.isFile()) continue;
       const fullPath = path.join(tempDir, entry.name);
       if (artifactRecovery.pendingPaths.has(canonicalPathKey(fullPath))) continue;
-      if (this.isActiveTempPath(fullPath)) continue;
+      if (this.isActiveTempPath(fullPath) || ownedElsewhere(fullPath)) continue;
       const manifestPath = path.join(tempDir, `rp4-${match[1]}.lossless.json`);
       if (await paths.pathExists(manifestPath)) continue;
 
       const stats = await statFile(fullPath);
-      if (!stats || (maxAgeMs > 0 && Date.now() - stats.mtimeMs < maxAgeMs)) continue;
+      if (!stats || tooYoung(fullPath, stats)) continue;
       let validationFailure = null;
       try {
         await ffmpeg.validateMedia(fullPath);
@@ -1459,7 +1759,7 @@ class RecordingManager {
       if ((!normalMatch && !repairMatch) || !entry.isFile()) continue;
       const fullPath = path.join(tempDir, entry.name);
       if (artifactRecovery.pendingPaths.has(canonicalPathKey(fullPath))) continue;
-      if (this.isActiveTempPath(fullPath)) continue;
+      if (this.isActiveTempPath(fullPath) || ownedElsewhere(fullPath)) continue;
       const isRepair = Boolean(repairMatch);
       const sessionUuid = normalMatch?.[1] || repairMatch[1];
       const extension = (normalMatch?.[2] || repairMatch[4]).toLowerCase();
@@ -1476,7 +1776,7 @@ class RecordingManager {
 
       const stats = await statFile(fullPath);
       if (!stats) continue;
-      if (maxAgeMs > 0 && Date.now() - stats.mtimeMs < maxAgeMs) continue;
+      if (tooYoung(fullPath, stats)) continue;
 
       // Anything with real content is salvaged into the recordings folder instead of
       // being deleted, so an interrupted take is never silently thrown away.
@@ -1552,7 +1852,7 @@ class RecordingManager {
       const match = /^rp4-([0-9a-f-]{36})\.lossless\.json$/i.exec(entry.name);
       if (!match || !entry.isFile()) continue;
       const manifestPath = path.join(tempDir, entry.name);
-      if (this.isActiveTempPath(manifestPath)) continue;
+      if (this.isActiveTempPath(manifestPath) || ownedElsewhere(manifestPath)) continue;
       const rawPath = path.join(tempDir, `rp4-${match[1]}.lossless.raw`);
       const audioPath = path.join(tempDir, `rp4-${match[1]}.lossless.pcm`);
       try {
@@ -1589,8 +1889,8 @@ class RecordingManager {
               expectedFrames: Number(manifest.frameCount) || undefined
             });
             stagedIdentity = await fileIdentity(finalizingPath);
-            stagedContentIdentity = await contentIdentity(finalizingPath);
-            if (!stagedIdentity || !stagedContentIdentity) {
+            stagedContentIdentity = contentIdentityFromFileIdentity(stagedIdentity);
+            if (!stagedIdentity) {
               throw new Error('무압축 최종화 파일의 정체성을 확인할 수 없습니다.');
             }
             const extension = path.extname(committedName).slice(1).toLowerCase();
@@ -1611,7 +1911,13 @@ class RecordingManager {
               };
               await writeJsonAtomic(manifestPath, journal);
               try {
-                await commitFileNoClobber(finalizingPath, target);
+                await commitFileNoClobber(finalizingPath, target, {
+                  onCopyPrepared: async (copiedContentIdentity) => {
+                    stagedContentIdentity = copiedContentIdentity;
+                    journal.stagedContentIdentity = copiedContentIdentity;
+                    await writeJsonAtomic(manifestPath, journal);
+                  }
+                });
                 committedTarget = target;
                 manifest = journal;
                 committed = true;
@@ -1772,7 +2078,7 @@ class RecordingManager {
       const existing = [];
       for (const candidate of candidates) {
         const stats = await statFile(candidate);
-        if (stats && !(maxAgeMs > 0 && Date.now() - stats.mtimeMs < maxAgeMs)) existing.push(candidate);
+        if (stats && !ownedElsewhere(candidate) && !tooYoung(candidate, stats)) existing.push(candidate);
       }
       if (!existing.length) continue;
       const quarantine = path.join(tempDir, 'recovery-quarantine');
@@ -1794,6 +2100,15 @@ class RecordingManager {
       });
     }
 
+      // A dead owner's file has done its job once nothing it listed is left.
+      for (const owner of ownership.deadOwners) {
+        const left = [];
+        for (const name of owner.names) {
+          if (await paths.pathExists(path.join(tempDir, name))) left.push(name);
+        }
+        if (!left.length) await fs.rm(owner.filePath, { force: true }).catch(() => {});
+      }
+
       return { removed, recovered, failed };
     } finally {
       this.recovering = false;
@@ -1810,7 +2125,7 @@ class RecordingManager {
     }
     if (webContentsId != null) this.startingWebContentsIds.add(webContentsId);
     try {
-      return await this.runFileMutation(() => this.startReserved(meta, { webContentsId }));
+      return await this.runStartReservation(() => this.startReserved(meta, { webContentsId }));
     } finally {
       if (webContentsId != null) this.startingWebContentsIds.delete(webContentsId);
     }
@@ -1867,6 +2182,8 @@ class RecordingManager {
       highestQueuedSegmentIndex: 0,
       handleClosed: false,
       bytes: 0,
+      currentFileBytes: 0,
+      ioFailed: false,
       queuedBytes: 0,
       writeChain: Promise.resolve(),
       acceptingWrites: true,
@@ -1882,6 +2199,8 @@ class RecordingManager {
         startedAt: new Date().toISOString()
       }
     });
+
+    this.touchOwnerHeartbeat();
 
     return {
       sessionId,
@@ -1905,7 +2224,7 @@ class RecordingManager {
     }
     if (webContentsId != null) this.startingWebContentsIds.add(webContentsId);
     try {
-      return await this.runFileMutation(() => this.startLosslessReserved(meta, { webContentsId }));
+      return await this.runStartReservation(() => this.startLosslessReserved(meta, { webContentsId }));
     } finally {
       if (webContentsId != null) this.startingWebContentsIds.delete(webContentsId);
     }
@@ -2045,6 +2364,8 @@ class RecordingManager {
       }
     });
 
+    this.touchOwnerHeartbeat();
+
     return {
       sessionId,
       format: 'avi',
@@ -2110,18 +2431,26 @@ class RecordingManager {
     const handle = audio ? session.audioHandle : session.rawHandle;
     const task = async () => {
       if (session.failed) throw new Error(session.failed);
+      const goodBytes = audio ? session.audioBytes : session.rawBytes;
       let offset = 0;
-      while (offset < chunk.length) {
-        const { bytesWritten } = await handle.write(chunk, offset, chunk.length - offset);
-        if (!Number.isFinite(bytesWritten) || bytesWritten <= 0) {
-          throw new Error('무압축 녹화 파일 쓰기가 진행되지 않았습니다.');
+      try {
+        while (offset < chunk.length) {
+          const { bytesWritten } = await handle.write(chunk, offset, chunk.length - offset);
+          if (!Number.isFinite(bytesWritten) || bytesWritten <= 0) {
+            throw new Error('무압축 녹화 파일 쓰기가 진행되지 않았습니다.');
+          }
+          offset += bytesWritten;
         }
-        offset += bytesWritten;
+      } catch (error) {
+        // Keep the raw stream aligned to whole frames / PCM blocks for reconstruction.
+        if (offset > 0) await handle.truncate(goodBytes).catch(() => {});
+        throw error;
       }
       if (audio) session.audioBytes += chunk.length;
       else {
         session.rawBytes += chunk.length;
         session.frameCount += 1;
+        session.lastWriteAt = Date.now();
         if (timestampUs != null) {
           if (session.firstFrameTimestampUs == null) session.firstFrameTimestampUs = timestampUs;
           session.lastFrameTimestampUs = timestampUs;
@@ -2203,6 +2532,8 @@ class RecordingManager {
           if (this.finalizing.get(payload.sessionId)?.promise === promise) {
             this.finalizing.delete(payload.sessionId);
           }
+          // Drop this session's names from the owner file (or the file itself) now.
+          return this.touchOwnerHeartbeat();
         });
       entry.promise = promise;
       this.finalizing.set(payload.sessionId, entry);
@@ -2339,9 +2670,11 @@ class RecordingManager {
         jobId
       });
       validated = true;
+      // A file ID (NTFS, POSIX) proves a hard-link commit without reading the file. Lossless
+      // AVIs are often tens of GB, so the SHA-256 is computed only when the commit has to
+      // fall back to a copy, and recorded in the journal before that copy starts.
       const stagedIdentity = await fileIdentity(finalizingPath);
-      const stagedContentIdentity = await contentIdentity(finalizingPath);
-      if (!stagedIdentity || !stagedContentIdentity) {
+      if (!stagedIdentity) {
         throw new Error('무압축 최종화 파일의 정체성을 확인할 수 없습니다.');
       }
       for (let attempt = 0; attempt < 500; attempt += 1) {
@@ -2353,14 +2686,25 @@ class RecordingManager {
           durationMs,
           frameCount: session.frameCount,
           stagedIdentity,
-          stagedContentIdentity
+          stagedContentIdentity: contentIdentityFromFileIdentity(stagedIdentity)
         };
         await writeJsonAtomic(session.manifestPath, journal);
         try {
           // Commit without replacing an unrelated file that may have appeared after the
           // name check. The journal still points at the staged file if the app crashes.
-          await commitFileNoClobber(finalizingPath, target);
-          if (!(await fileMatchesContentIdentity(target, stagedContentIdentity))) {
+          const commit = await commitFileNoClobber(finalizingPath, target, {
+            onCopyPrepared: async (copiedContentIdentity) => {
+              await writeJsonAtomic(session.manifestPath, {
+                ...journal,
+                stagedContentIdentity: copiedContentIdentity
+              });
+            }
+          });
+          // The copy fallback already compared the target with the staged content.
+          const verified = commit.sourceContentIdentity
+            ? true
+            : await fileMatchesIdentity(target, stagedIdentity);
+          if (!verified) {
             throw new Error('커밋된 무압축 AVI의 정체성을 확인할 수 없습니다.');
           }
           break;
@@ -2483,8 +2827,12 @@ class RecordingManager {
     }
     session.queuedBytes += chunk.length;
     const writeTask = async () => {
-      if (session.failed && !terminal) throw new Error(session.failed);
+      // After a soft stop (queue limit, low disk) the file is intact, so the recorder's
+      // final chunks may still be appended. After an I/O error the file ends at the last
+      // good chunk, and anything appended past that point would be unreadable.
+      if (session.failed && (!terminal || session.ioFailed)) throw new Error(session.failed);
 
+      let chunkStartPosition = null;
       try {
         if (session.segmentedClip && segmentIndex !== session.currentSegmentIndex) {
           await this.closeSessionHandle(session);
@@ -2504,7 +2852,9 @@ class RecordingManager {
           session.handleClosed = false;
           session.currentSegmentIndex = segmentIndex;
           session.segmentPaths.push(segmentPath);
+          session.currentFileBytes = 0;
         }
+        chunkStartPosition = Number(session.currentFileBytes) || 0;
         let offset = 0;
         while (offset < chunk.length) {
           const { bytesWritten } = await session.handle.write(
@@ -2517,10 +2867,17 @@ class RecordingManager {
           }
           offset += bytesWritten;
           session.bytes += bytesWritten;
+          session.currentFileBytes = (Number(session.currentFileBytes) || 0) + bytesWritten;
+          session.lastWriteAt = Date.now();
         }
       } catch (error) {
         // Surface the failure instead of continuing to produce a corrupt file.
         session.failed = `녹화 데이터를 디스크에 쓸 수 없습니다. ${error.message}`;
+        session.ioFailed = true;
+        if (chunkStartPosition != null && !session.handleClosed) {
+          // Drop a half-written chunk so the partial recording ends on a whole chunk.
+          await session.handle.truncate(chunkStartPosition).catch(() => {});
+        }
         throw new Error(session.failed, { cause: error });
       }
 
@@ -2594,6 +2951,8 @@ class RecordingManager {
           if (this.finalizing.get(payload.sessionId)?.promise === promise) {
             this.finalizing.delete(payload.sessionId);
           }
+          // Drop this session's names from the owner file (or the file itself) now.
+          return this.touchOwnerHeartbeat();
         });
       entry.promise = promise;
       this.finalizing.set(payload.sessionId, entry);
@@ -2615,6 +2974,10 @@ class RecordingManager {
         const sourceSegments = [...session.segmentPaths];
         const expectsAudio = Boolean(session.meta.hasSystemAudio || session.meta.hasMic);
         await ffmpeg.concatSegments(session.segmentPaths, combinedPath, {
+          outpointsMs: Array.isArray(session.meta.segmentOutpointsMs)
+            && session.meta.segmentOutpointsMs.length === session.segmentPaths.length
+            ? session.meta.segmentOutpointsMs
+            : null,
           jobId: `clip-concat:${session.baseName}`,
           totalDurationMs: Number(payload.durationMs) || Number(session.meta.durationMs) || 0,
           requireAudio: expectsAudio,
@@ -2637,23 +3000,23 @@ class RecordingManager {
         }
       } catch (error) {
         await fs.rm(combinedPath, { force: true }).catch(() => {});
-        session.failed = `클립 세그먼트를 결합하지 못했습니다. ${error?.message || error}`.slice(0, 500);
-        // Preserve the largest complete segment as a visible partial recording. The
-        // remaining app-owned temp files stay recoverable on the next launch.
-        const candidates = await Promise.all(session.segmentPaths.map(async (filePath) => ({
-          filePath,
-          stats: await statFile(filePath)
-        })));
-        const largest = candidates.filter((entry) => entry.stats?.size > 0)
-          .sort((a, b) => b.stats.size - a.stats.size)[0];
-        if (largest) session.tempPath = largest.filePath;
+        // A recent clip has a privacy boundary, so an untrimmed epoch must never be
+        // published. Fall back to the newest epoch alone: finalize() re-encodes it to the
+        // clip window and saves it as a partial clip. Older epochs are removed with it.
+        const newest = session.segmentPaths[session.segmentPaths.length - 1];
+        for (const filePath of session.segmentPaths) {
+          if (filePath !== newest) session.cleanupTempPaths.add(filePath);
+        }
+        session.tempPath = newest;
+        session.clipConcatFailure = `클립 세그먼트를 결합하지 못해 마지막 구간만 저장했습니다. ${error?.message || error}`
+          .slice(0, 500);
       }
     }
 
     const tempStats = await statFile(session.tempPath);
     session.bytes = Math.max(session.bytes, tempStats?.size || 0);
     if (session.bytes === 0) {
-      await fs.rm(session.tempPath, { force: true });
+      await this.discardSessionTemps(session);
       return null;
     }
 
@@ -2670,9 +3033,16 @@ class RecordingManager {
         ? payload.failureReason.trim().slice(0, 500)
         : null
     );
+    if (failureReason && session.forceRemux) {
+      // A failed recent clip is never saved untrimmed: whatever reached disk may start
+      // before the clip window. The renderer keeps the in-memory buffer for a retry.
+      await this.discardSessionTemps(session);
+      return null;
+    }
     const finalized = failureReason
       ? await this.keepPartial(session, failureReason, { durationMs })
       : await this.finalize(session, { durationMs });
+    const savedDurationMs = Number(finalized.durationMs) > 0 ? Number(finalized.durationMs) : durationMs;
     const stats = await statFile(finalized.filePath);
     const outcome = finalized.partial
       ? 'partial'
@@ -2688,7 +3058,7 @@ class RecordingManager {
       partial: Boolean(finalized.partial),
       failureReason: finalized.failureReason || null,
       outcome,
-      durationMs,
+      durationMs: savedDurationMs,
       stoppedAt: new Date().toISOString(),
       bytes: stats?.size || 0
     };
@@ -2701,12 +3071,12 @@ class RecordingManager {
     if (verificationPending) {
       this.enqueueVerification(
         finalized.filePath,
-        durationMs,
+        savedDurationMs,
         finalized.optimizable,
         Boolean(meta.hasSystemAudio || meta.hasMic)
       );
     } else if (finalized.optimizable && this.settings.value.optimizeMp4) {
-      this.enqueueOptimize(finalized.filePath, durationMs);
+      this.enqueueOptimize(finalized.filePath, savedDurationMs);
     }
 
     return {
@@ -2765,15 +3135,30 @@ class RecordingManager {
     // start boundary rather than stream-copying from a preceding H.264 keyframe.
     if (session.forceRemux) {
       const staging = await recordingStagingPath(session.recordingsDir, targetFormat);
-      const recentDurationMs = Number(session.meta.trimRecentMs) || durationMs;
+      const requestedRecentMs = Number(session.meta.trimRecentMs) || durationMs;
       const endOffsetMs = Math.max(0, Number(session.meta.trimEndOffsetMs) || 0);
+      let recentDurationMs = requestedRecentMs;
       try {
         this.emit('recording:convert-progress', { phase: 'clip', ratio: 0 });
         const progress = (ratio) => this.emit('recording:convert-progress', { phase: 'clip', ratio });
 
+        // The renderer estimates the window from wall-clock epoch times, which run ahead of
+        // the encoded timeline (each epoch switch loses a few frames). Measure what was
+        // actually encoded so a buffer shorter than the target is not rejected as "too
+        // short" and the saved duration matches the file.
+        const fps = Math.max(1, Math.min(240, Number(session.meta.fps) || 60));
+        const contentEndMs = await ffmpeg.measureStreamEndMs(session.tempPath, {
+          frameMs: 1000 / fps,
+          jobId: `clip:${session.baseName}`
+        });
+        if (contentEndMs > endOffsetMs) {
+          recentDurationMs = Math.max(1, Math.min(requestedRecentMs, Math.round(contentEndMs - endOffsetMs)));
+        }
+
         await ffmpeg.trimRecentPrecisely(session.tempPath, staging, {
           durationMs: recentDurationMs,
           endOffsetMs,
+          knownEndMs: contentEndMs,
           fps: session.meta.fps,
           bitrateMbps: session.meta.bitrateMbps,
           audioBitrateKbps: session.meta.audioBitrateKbps,
@@ -2782,16 +3167,25 @@ class RecordingManager {
           jobId: `clip:${session.baseName}`,
           onProgress: progress
         });
-        await ffmpeg.validateMedia(staging, {
-          expectedDurationMs: recentDurationMs,
+        // After a failed epoch concat only the newest epoch is trimmed, and it may be
+        // shorter than the clip window. `-t` still caps it at the window.
+        const newestOnly = Boolean(session.clipConcatFailure);
+        const validated = await ffmpeg.validateMedia(staging, {
+          expectedDurationMs: newestOnly ? 0 : recentDurationMs,
           requireAudio: expectsAudio,
           maxDurationRatio: 1.05
         });
+        if (newestOnly && !(validated.durationMs > 0)) {
+          throw new Error('마지막 클립 구간에 저장할 장면이 없습니다.');
+        }
+        const savedDurationMs = newestOnly
+          ? Math.min(recentDurationMs, Math.round(validated.durationMs))
+          : recentDurationMs;
         const committed = await commitArtifact(
           staging,
           targetFormat,
           [session.tempPath],
-          recentDurationMs
+          savedDurationMs
         );
         return {
           filePath: committed.target,
@@ -2799,11 +3193,45 @@ class RecordingManager {
           converted: true,
           optimizable: false,
           cleanupPending: committed.cleanupPending,
-          journalPath: committed.journalPath
+          journalPath: committed.journalPath,
+          durationMs: savedDurationMs,
+          ...(newestOnly ? { partial: true, failureReason: session.clipConcatFailure } : {})
         };
       } catch (error) {
         await fs.rm(staging, { force: true }).catch(() => {});
-        return this.keepOriginal(session, error, { durationMs });
+        // Never fall back to the whole untrimmed buffer for a recent clip. The renderer
+        // reports the failure and keeps the in-memory buffer so the user can retry.
+        await this.discardSessionTemps(session);
+        throw new Error(`클립의 최근 구간을 잘라내지 못해 저장하지 않았습니다. ${error?.message || error}`
+          .slice(0, 500), { cause: error });
+      }
+    }
+
+    if (recordedContainer === 'webm' && targetFormat === 'webm' && !session.segmentedClip) {
+      // MediaRecorder writes WebM as a live stream with no duration and no cue index, so
+      // players cannot show the length or seek well. A stream-copy pass adds both. If it
+      // fails, the recording is saved exactly as recorded, as before.
+      const staging = await recordingStagingPath(session.recordingsDir, 'webm');
+      this.addFinalizingPath(session.sessionId, staging);
+      try {
+        this.emit('recording:convert-progress', { phase: 'remux', ratio: 0 });
+        await ffmpeg.remux(session.tempPath, staging, {
+          totalDurationMs: durationMs,
+          requireAudio: expectsAudio,
+          onProgress: (ratio) => this.emit('recording:convert-progress', { phase: 'remux', ratio })
+        });
+        await ffmpeg.validateMedia(staging, { expectedDurationMs: durationMs, requireAudio: expectsAudio });
+        const committed = await commitArtifact(staging, 'webm', [session.tempPath]);
+        return {
+          filePath: committed.target,
+          format: 'webm',
+          converted: false,
+          optimizable: false,
+          cleanupPending: committed.cleanupPending,
+          journalPath: committed.journalPath
+        };
+      } catch {
+        await fs.rm(staging, { force: true }).catch(() => {});
       }
     }
 
@@ -2902,6 +3330,19 @@ class RecordingManager {
       cleanupPending: committed.cleanupPending,
       journalPath: committed.journalPath
     };
+  }
+
+  /** Remove every temp file a session owns (used when nothing may be published). */
+  async discardSessionTemps(session) {
+    const targets = new Set([
+      session.tempPath,
+      ...(Array.isArray(session.segmentPaths) ? session.segmentPaths : []),
+      ...(session.cleanupTempPaths ? [...session.cleanupTempPaths] : [])
+    ].filter((filePath) => typeof filePath === 'string' && filePath));
+    for (const filePath of targets) {
+      // Retries cover a short-lived Windows/antivirus handle on a just-closed file.
+      await fs.rm(filePath, { force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
+    }
   }
 
   /** Conversion failed: keep the untouched recording so nothing is ever lost. */
@@ -3057,7 +3498,7 @@ class RecordingManager {
     }
     this.emit('recording:verify', { filePath, state: 'start' });
     try {
-      await ffmpeg.validateMedia(filePath, {
+      const contract = await ffmpeg.validateMedia(filePath, {
         expectedDurationMs: durationMs,
         requireAudio,
         jobId: job.jobId
@@ -3077,7 +3518,17 @@ class RecordingManager {
           partial: false,
           outcome: meta.outcome === 'exact' ? 'exact' : meta.outcome,
           verificationPending: false,
-          failureReason: null
+          failureReason: null,
+          // Lets the optimizer skip a second full decode of this exact file.
+          ...(sourceIdentity && contract
+            ? {
+                verifiedContract: {
+                  durationMs: Number(contract.durationMs) || 0,
+                  frameCount: Number(contract.frameCount) || 0,
+                  identity: sourceIdentity
+                }
+              }
+            : {})
         });
       }
       this.emit('recording:verify', { filePath, state: 'done' });
@@ -3209,6 +3660,8 @@ class RecordingManager {
 
     try {
       while (this.optimizeQueue.length > 0) {
+        await this.waitForRecordingIdle();
+        if (this.optimizationCancelled) break;
         const job = this.optimizeQueue.shift();
         const jobKey = job.key || recordingWorkKey(job.filePath);
         if (this.deletingFiles.has(jobKey)) continue;
@@ -3244,10 +3697,18 @@ class RecordingManager {
           }
           if (this.deletingFiles.has(jobKey)) continue;
           this.emit('recording:optimize', { filePath: job.filePath, state: 'start' });
-          const sourceContract = await ffmpeg.validateMedia(job.filePath, {
-            expectedDurationMs: job.durationMs,
-            jobId: this.optimizingJobId
-          }) || {};
+          // The verification pass already decoded this exact file (same identity), so its
+          // duration and frame count stand in for a second full decode.
+          const verified = ownership.meta.verifiedContract;
+          const reuseVerified = verified && Number(verified.frameCount) > 0
+            && normalizeStagedIdentity(verified.identity)
+            && await fileMatchesIdentity(job.filePath, verified.identity);
+          const sourceContract = reuseVerified
+            ? { durationMs: Number(verified.durationMs) || 0, frameCount: Number(verified.frameCount) }
+            : await ffmpeg.validateMedia(job.filePath, {
+              expectedDurationMs: job.durationMs,
+              jobId: this.optimizingJobId
+            }) || {};
           if (this.deletingFiles.has(jobKey)) continue;
           if (!(await fileMatchesIdentity(job.filePath, sourceIdentity))) {
             throw codedError('SOURCE_CHANGED', '최적화 검증 중 원본 파일이 변경되었습니다.');
@@ -3275,6 +3736,13 @@ class RecordingManager {
           if (after && before && after.size > before.size * 0.5) {
             const expectedDurationMs = sourceContract.durationMs || job.durationMs;
             const expectedFrames = sourceContract.frameCount || 0;
+            // Pin the remux output before decoding it. A same-directory rename keeps this
+            // identity, so proving the swapped-in file is still that unchanged file
+            // replaces a second full decode after the move.
+            const optimizedIdentity = await fileIdentity(optimized);
+            if (!optimizedIdentity) {
+              throw codedError('INVALID_REPLACEMENT_FILE', '교체할 최적화 파일을 확인할 수 없습니다.');
+            }
             await ffmpeg.validateMedia(optimized, {
               expectedDurationMs,
               expectedFrames,
@@ -3294,18 +3762,25 @@ class RecordingManager {
                 if (this.deletingFiles.has(jobKey)) {
                   throw codedError('CANCELLED', '파일 삭제 요청으로 최적화를 중단했습니다.');
                 }
-                await ffmpeg.validateMedia(filePath, {
-                  expectedDurationMs,
-                  expectedFrames,
-                  jobId: this.optimizingJobId
-                });
+                if (!(await fileMatchesIdentity(filePath, optimizedIdentity))) {
+                  // Not provably the validated file (e.g. a copy fallback): decode it.
+                  await ffmpeg.validateMedia(filePath, {
+                    expectedDurationMs,
+                    expectedFrames,
+                    jobId: this.optimizingJobId
+                  });
+                }
                 if (this.deletingFiles.has(jobKey)) {
                   throw codedError('CANCELLED', '파일 삭제 요청으로 최적화를 중단했습니다.');
                 }
               }
             });
             const meta = this.metadata.get(job.filePath);
-            if (meta) await this.setMetadata(job.filePath, { ...meta, optimized: true, bytes: after.size });
+            if (meta) {
+              const next = { ...meta, optimized: true, bytes: after.size };
+              delete next.verifiedContract;
+              await this.setMetadata(job.filePath, next);
+            }
             this.emit('recording:optimize', { filePath: job.filePath, state: 'done' });
           } else {
             await fs.rm(optimized, { force: true });
@@ -3641,6 +4116,7 @@ class RecordingManager {
 
     await Promise.allSettled([...this.finalizing.values()].map((entry) => entry.promise));
     await Promise.allSettled([...this.screenshotJobs]);
+    await this.stopOwnerHeartbeat();
     await this.flushIndex().catch((error) => {
       this.emit('app:notice', {
         level: 'warn',

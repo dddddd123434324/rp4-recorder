@@ -34,9 +34,29 @@ function getDisplayPayload() {
       bounds: display.bounds,
       workArea: display.workArea,
       scaleFactor: display.scaleFactor,
+      physicalBounds: physicalBoundsFor(display),
       primary: display.id === primaryId
     }))
   };
+}
+
+/**
+ * Physical-pixel rectangle of a display, where the platform can tell us. On mixed-DPI
+ * Windows desktops the DIP rectangles of different monitors do not line up with their
+ * physical layout, so the area selector needs the real pixels to map its overlay onto
+ * each monitor. Returns null where the API is missing or fails; the selector then keeps
+ * its single linear mapping.
+ */
+function physicalBoundsFor(display) {
+  if (typeof screen.dipToScreenRect !== 'function') return null;
+  try {
+    const rect = screen.dipToScreenRect(null, display.bounds);
+    const values = [rect?.x, rect?.y, rect?.width, rect?.height];
+    if (!values.every(Number.isFinite) || rect.width <= 0 || rect.height <= 0) return null;
+    return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+  } catch {
+    return null;
+  }
 }
 
 function rectIntersection(a, b) {
@@ -56,8 +76,18 @@ function rectIntersection(a, b) {
  * Maps an absolute desktop rectangle onto one display. Cross-monitor selections are
  * rejected instead of silently discarding the portion outside the largest intersection.
  */
-function normalizeDesktopArea(rect) {
-  if (!rect || rect.width < MIN_SELECTION_PX || rect.height < MIN_SELECTION_PX) return null;
+function normalizeDesktopArea(input) {
+  // The rectangle comes from a renderer. Keep only four finite numbers so extra or
+  // non-numeric properties never travel further into the main process.
+  if (!input || typeof input !== 'object') return null;
+  const rect = {
+    x: Number(input.x),
+    y: Number(input.y),
+    width: Number(input.width),
+    height: Number(input.height)
+  };
+  if (!Object.values(rect).every(Number.isFinite)) return null;
+  if (rect.width < MIN_SELECTION_PX || rect.height < MIN_SELECTION_PX) return null;
 
   const { displays } = getDisplayPayload();
   const display = displays.find((item) => (

@@ -291,7 +291,7 @@ async function run() {
   check('legacy settings have no substituted profile', legacyShaped.profile === null);
   check('legacy hotkeys survive normalization', legacyShaped.hotkeys.recordToggle === 'Alt+F9');
   check('missing hotkeys fall back to defaults',
-    legacyShaped.hotkeys.clipSave === 'CommandOrControl+Shift+V');
+    legacyShaped.hotkeys.clipSave === require('../src/main/settings').DEFAULT_HOTKEYS.clipSave);
   const boundedSettings = require('../src/main/settings').normalize({
     customPresets: [{ id: 'p'.repeat(MAX_PRESET_ID_LENGTH + 100), name: 'test', profile: {} }],
     hotkeys: { recordToggle: `Alt+${'K'.repeat(MAX_ACCELERATOR_LENGTH + 100)}` }

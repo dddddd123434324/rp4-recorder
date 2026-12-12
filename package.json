@@ -19,7 +19,8 @@
     "dist": "cross-env CSC_IDENTITY_AUTO_DISCOVERY=false ELECTRON_BUILDER_DISABLE_BUILD_CACHE=true electron-builder --win --x64 --publish never && node scripts/write-checksums.js",
     "dist:store": "npm run legal:update && cross-env CSC_IDENTITY_AUTO_DISCOVERY=false ELECTRON_BUILDER_DISABLE_BUILD_CACHE=true electron-builder --win appx --x64 --config electron-builder.store.yml --publish never && npm run smoke:store",
     "legal:update": "node scripts/update-legal.js",
-    "checksums": "node scripts/write-checksums.js"
+    "checksums": "node scripts/write-checksums.js",
+    "verify:ffmpeg": "node scripts/verify-ffmpeg.js"
   },
   "build": {
     "appId": "com.rp4.recorder",
@@ -30,6 +31,13 @@
       "node_modules/ffmpeg-static/**/*"
     ],
     "afterPack": "scripts/after-pack.js",
+    "electronFuses": {
+      "runAsNode": false,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true
+    },
     "directories": {
       "output": "dist"
     },

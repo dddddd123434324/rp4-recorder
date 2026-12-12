@@ -60,14 +60,52 @@
    * Chooses the recorder type for a requested output format and reports how the file will
    * be finished so the UI can be honest about it.
    */
-  function pickRecorderMime(format) {
+  // H.264 levels as [level_idc, max macroblocks per second, max frame size in macroblocks].
+  const H264_LEVELS = [
+    [0x1E, 40500, 1620], [0x1F, 108000, 3600], [0x20, 216000, 5120],
+    [0x28, 245760, 8192], [0x2A, 522240, 8704], [0x32, 589824, 22080],
+    [0x33, 983040, 36864], [0x34, 2073600, 36864], [0x3C, 4177920, 139264],
+    [0x3D, 8355840, 139264], [0x3E, 16711680, 139264]
+  ];
+
+  /** Lowest H.264 level that allows this frame size and rate, or 0 when unknown. */
+  function h264LevelFor({ width, height, fps } = {}) {
+    const w = Number(width);
+    const h = Number(height);
+    const rate = Number(fps);
+    if (!(w > 0 && h > 0 && rate > 0)) return 0;
+    const frameMbs = Math.ceil(w / 16) * Math.ceil(h / 16);
+    const mbps = frameMbs * rate;
+    const level = H264_LEVELS.find(([, maxMbps, maxFs]) => frameMbs <= maxFs && mbps <= maxMbps);
+    return level ? level[0] : 0;
+  }
+
+  /**
+   * MP4 candidates for one output size. The fixed avc1.640028 string is level 4.0, which
+   * is below what 1080p60, 1440p60 or 1080p120 need; an encoder may then fall back to
+   * software or produce an out-of-spec stream. Ask for the computed level first, then let
+   * the browser choose ("avc1"), and keep the old fixed strings only as a last resort.
+   */
+  function mp4Candidates(output) {
+    const level = h264LevelFor(output);
+    if (!level) return MP4_DIRECT;
+    const hex = level.toString(16).toUpperCase().padStart(2, '0');
+    const computed = ['6400', '4D00', '4200'].map((profile) => (
+      `video/mp4;codecs=avc1.${profile}${hex},mp4a.40.2`
+    ));
+    const generic = MP4_DIRECT.filter((type) => !/avc1\.[0-9A-F]{6}/i.test(type));
+    const fixed = level <= 0x28 ? MP4_DIRECT.filter((type) => /avc1\.[0-9A-F]{6}/i.test(type)) : [];
+    return [...new Set([...computed, ...fixed, ...generic])];
+  }
+
+  function pickRecorderMime(format, output = null) {
     if (format === 'webm') {
       const mimeType = firstSupported(WEBM_DIRECT);
       if (!mimeType) return null;
       return { mimeType, ...describeMime(mimeType), finish: 'direct' };
     }
 
-    const direct = firstSupported(MP4_DIRECT);
+    const direct = firstSupported(mp4Candidates(output || {}));
     if (direct) {
       return { mimeType: direct, ...describeMime(direct), finish: 'direct' };
     }
@@ -221,6 +259,29 @@
   }
 
   /**
+   * Where a crop lands on the fixed output. Normal recordings scale to fit and centre.
+   * Lossless recordings never resample: the crop is drawn 1:1 from the top-left, cut off
+   * or padded with black if the window has been resized since recording started.
+   */
+  function drawGeometry(crop, output, preserveScale) {
+    if (preserveScale) {
+      const width = Math.max(1, Math.min(crop.width, output.width));
+      const height = Math.max(1, Math.min(crop.height, output.height));
+      return {
+        sx: crop.x, sy: crop.y, sw: width, sh: height,
+        dx: 0, dy: 0, dw: width, dh: height
+      };
+    }
+    const scale = Math.min(output.width / crop.width, output.height / crop.height);
+    const dw = Math.max(1, Math.round(crop.width * scale));
+    const dh = Math.max(1, Math.round(crop.height * scale));
+    return {
+      sx: crop.x, sy: crop.y, sw: crop.width, sh: crop.height,
+      dx: Math.round((output.width - dw) / 2), dy: Math.round((output.height - dh) / 2), dw, dh
+    };
+  }
+
+  /**
    * Crops (and if needed scales) a video track.
    *
    * Uses MediaStreamTrackProcessor so the work is driven by arriving frames rather than by
@@ -231,7 +292,7 @@
    * The output size is fixed for the lifetime of the track: changing resolution mid-stream
    * would force the H.264 encoder to re-initialise.
    */
-  function createProcessedTrack(videoTrack, { getCrop, output, onFailure = null }) {
+  function createProcessedTrack(videoTrack, { getCrop, output, preserveScale = false, onFailure = null }) {
     const processor = new window.MediaStreamTrackProcessor({ track: videoTrack });
     const generator = new window.MediaStreamTrackGenerator({ kind: 'video' });
 
@@ -285,21 +346,12 @@
             }));
           } else {
             const ctx = ensureCanvas();
-            const scale = Math.min(output.width / crop.width, output.height / crop.height);
-            const drawWidth = Math.max(1, Math.round(crop.width * scale));
-            const drawHeight = Math.max(1, Math.round(crop.height * scale));
-            const offsetX = Math.round((output.width - drawWidth) / 2);
-            const offsetY = Math.round((output.height - drawHeight) / 2);
-
-            if (drawWidth !== output.width || drawHeight !== output.height) {
+            const g = drawGeometry(crop, output, preserveScale);
+            if (g.dw !== output.width || g.dh !== output.height) {
               ctx.fillStyle = '#000';
               ctx.fillRect(0, 0, output.width, output.height);
             }
-            ctx.drawImage(
-              frame,
-              crop.x, crop.y, crop.width, crop.height,
-              offsetX, offsetY, drawWidth, drawHeight
-            );
+            ctx.drawImage(frame, g.sx, g.sy, g.sw, g.sh, g.dx, g.dy, g.dw, g.dh);
             controller.enqueue(new window.VideoFrame(canvas, {
               timestamp: frame.timestamp,
               duration: frame.duration ?? undefined
@@ -348,6 +400,7 @@
     getCrop,
     output,
     fps,
+    preserveScale = false,
     onFailure = null
   }) {
     const video = document.createElement('video');
@@ -389,21 +442,12 @@
       if (video.readyState >= 2 && video.videoWidth && video.videoHeight) {
         try {
           const crop = getCrop(video.videoWidth, video.videoHeight);
-        const scale = Math.min(output.width / crop.width, output.height / crop.height);
-        const drawWidth = Math.max(1, Math.round(crop.width * scale));
-        const drawHeight = Math.max(1, Math.round(crop.height * scale));
-        const offsetX = Math.round((output.width - drawWidth) / 2);
-        const offsetY = Math.round((output.height - drawHeight) / 2);
-
-        if (drawWidth !== output.width || drawHeight !== output.height) {
-          context.fillStyle = '#000';
-          context.fillRect(0, 0, output.width, output.height);
-        }
-          context.drawImage(
-          video,
-          crop.x, crop.y, crop.width, crop.height,
-          offsetX, offsetY, drawWidth, drawHeight
-          );
+          const g = drawGeometry(crop, output, preserveScale);
+          if (g.dw !== output.width || g.dh !== output.height) {
+            context.fillStyle = '#000';
+            context.fillRect(0, 0, output.width, output.height);
+          }
+          context.drawImage(video, g.sx, g.sy, g.sw, g.sh, g.dx, g.dy, g.dw, g.dh);
           consecutiveFailures = 0;
           firstFailureAt = 0;
         } catch (error) {
@@ -413,10 +457,22 @@
       schedule();
     };
 
+    // requestVideoFrameCallback stops firing while the video element is not rendered
+    // (for example a hidden window). A slower timer keeps frames coming in that case;
+    // whichever fires first draws and cancels the other.
+    const backstopMs = Math.max(250, Math.round(3000 / fps));
     const schedule = () => {
       if (stopped) return;
       if (video.requestVideoFrameCallback) {
-        frameHandle = video.requestVideoFrameCallback(draw);
+        const fire = () => {
+          if (video.cancelVideoFrameCallback && frameHandle) video.cancelVideoFrameCallback(frameHandle);
+          window.clearTimeout(timerHandle);
+          frameHandle = 0;
+          timerHandle = 0;
+          draw();
+        };
+        frameHandle = video.requestVideoFrameCallback(fire);
+        timerHandle = window.setTimeout(fire, backstopMs);
       } else {
         timerHandle = window.setTimeout(draw, Math.max(4, Math.round(1000 / fps)));
       }
@@ -496,10 +552,18 @@
       let output = { width: util.makeEven(frameWidth), height: util.makeEven(frameHeight) };
       let cropPoller = null;
 
-      if (wantsAreaCrop || wantsWindowCrop) {
+      // A lossless frame must match the even output size exactly. A full screen with an
+      // odd width or height goes through the crop path with a whole-frame crop, which
+      // drops the last column/row without resampling (zero-copy where supported).
+      const oddLosslessFrame = Boolean(profile.lossless)
+        && (output.width !== frameWidth || output.height !== frameHeight);
+
+      if (wantsAreaCrop || wantsWindowCrop || oddLosslessFrame) {
         let getCrop;
 
-        if (wantsAreaCrop) {
+        if (!wantsAreaCrop && !wantsWindowCrop) {
+          getCrop = (width, height) => alignRect({ x: 0, y: 0, width, height }, width, height);
+        } else if (wantsAreaCrop) {
           getCrop = (width, height) => areaCropFor(width, height, areaSelection);
         } else {
           const initialCrop = await window.rp4.getWindowClientCrop(source.id);
@@ -517,12 +581,14 @@
           ? createProcessedTrack(videoTrack, {
               getCrop,
               output,
+              preserveScale: Boolean(profile.lossless),
               onFailure: onVideoProcessingFailure
             })
           : await createCanvasCroppedTrack(videoTrack, {
               getCrop,
               output,
               fps: profile.fps,
+              preserveScale: Boolean(profile.lossless),
               onFailure: onVideoProcessingFailure
             });
         disposers.push(() => videoOut.stop?.());

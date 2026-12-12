@@ -151,7 +151,7 @@
         '원본 프레임을 압축하지 않고 AVI로 저장합니다. 큰 화면에서는 프레임을 자동으로 건너뛸 수 있지만, 저장되는 프레임은 원본 해상도·무압축으로 유지됩니다.';
       return;
     }
-    const codec = RP4.capture.pickRecorderMime(profile.format);
+    const codec = RP4.capture.pickRecorderMime(profile.format, profile);
     els.pipelineNote.classList.remove('hidden');
 
     if (!codec) {
@@ -420,6 +420,7 @@
     const primary = screens.find((source) => source.display?.primary) || screens[0];
     if (!primary) {
       RP4.ui.setStatus('소스 없음', '캡처 가능한 화면을 찾지 못했습니다.', 'warn');
+      RP4.ui.showToast('캡처 가능한 화면을 찾지 못했습니다.');
       return;
     }
     await chooseSource(primary, 'screen', { allowBusy: true });
@@ -1008,7 +1009,7 @@
    */
   async function runSmokeChecks() {
     const profile = RP4.profile.get();
-    const codec = RP4.capture.pickRecorderMime(profile.format);
+    const codec = RP4.capture.pickRecorderMime(profile.format, profile);
     const report = {
       recordingsDir: state.appInfo.recordingsDir,
       ffmpegAvailable: state.appInfo.ffmpegAvailable,
