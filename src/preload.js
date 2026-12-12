@@ -30,6 +30,9 @@ async function invokeStructured(channel, payload) {
 // contextBridge and per-frame invoke round trips. Preload only validates and forwards
 // the dedicated port to the trusted main-process channel.
 globalThis.addEventListener('message', (event) => {
+  // Only this page's own window may hand over the port, never an embedded frame or an
+  // opener (Electron's documented pattern for main-world-to-preload ports).
+  if (event.source !== globalThis.window) return;
   if (event.data?.type !== 'rp4:lossless-writer-port') return;
   const sessionId = String(event.data.sessionId || '');
   const port = event.ports?.[0];
