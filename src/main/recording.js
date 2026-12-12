@@ -40,6 +40,15 @@ const ACTIVE_RECORDING_WRITE_WINDOW_MS = 5000;
 const MAX_OPTIMIZE_DEFERRAL_MS = 10 * 60 * 1000;
 const OPTIMIZE_DEFERRAL_POLL_MS = 1000;
 const UUID_PATTERN = '[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
+// Each running app instance lists the temp files it owns in rp4-owner-<instance>.json and
+// refreshes it while it records. Another instance (a second install sharing the folder)
+// never touches files a live owner lists, and files a dead owner listed are recovered at
+// once instead of waiting for the next launch's age threshold.
+const OWNER_FILE_PATTERN = new RegExp(`^rp4-owner-(${UUID_PATTERN})\\.json$`, 'i');
+const OWNER_TMP_PATTERN = new RegExp(`^rp4-owner-(${UUID_PATTERN})\\.json\\.(${UUID_PATTERN})\\.tmp$`, 'i');
+const OWNER_HEARTBEAT_MS = 5000;
+const OWNER_STALE_MS = 30 * 1000;
+const MAX_OWNER_FILE_BYTES = 1024 * 1024;
 const CONCAT_LIST_PATTERN = new RegExp(
   `^rp4-${UUID_PATTERN}\\.part\\.(?:webm|mp4|mkv)\\.concat-${UUID_PATTERN}\\.txt$`,
   'i'
@@ -761,6 +770,20 @@ function normalizeArtifactJournal(value) {
 }
 
 /** Opens only a direct regular-file child of an app-owned directory. */
+/**
+ * Whether a process with this id exists. A reused id only makes an owner look alive,
+ * which keeps its files protected until the owner file goes stale; it never deletes.
+ */
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
 async function openOwnedRegularFile(ownedDir, filePath, flags, { optional = false } = {}) {
   // BigInt stats keep 64-bit NTFS file IDs exact; as Numbers they lose precision.
   const item = await fs.lstat(filePath, { bigint: true }).catch((error) => {
@@ -997,6 +1020,10 @@ class RecordingManager {
     // the gate, so everything queued after it still runs strictly in order.
     this.startupRecoveryActive = false;
     this.recoveryBypassChain = Promise.resolve();
+    this.instanceId = crypto.randomUUID();
+    this.ownerFiles = new Set();
+    this.ownerTimer = null;
+    this.ownerChain = Promise.resolve();
     this.moveFile = move;
     this.maxSessionQueuedBytes = Math.max(1, Number(maxSessionQueuedBytes) || MAX_SESSION_QUEUED_BYTES);
   }
@@ -1064,6 +1091,123 @@ class RecordingManager {
     const result = this.recoveryBypassChain.then(task, task);
     this.recoveryBypassChain = result.catch(() => {});
     return result;
+  }
+
+  /** Raw active temp paths grouped by their directory. */
+  activeTempPathsByDir() {
+    const groups = new Map();
+    const add = (filePath) => {
+      const dir = path.dirname(filePath);
+      const key = canonicalPathKey(dir);
+      if (!groups.has(key)) groups.set(key, { dir, names: new Set() });
+      groups.get(key).names.add(path.basename(filePath));
+    };
+    for (const session of this.sessions.values()) this.sessionTempPaths(session).forEach(add);
+    for (const session of this.losslessSessions.values()) this.sessionTempPaths(session).forEach(add);
+    for (const entry of this.finalizing.values()) (entry.paths || []).forEach(add);
+    return groups;
+  }
+
+  /** Refresh the owner files now, and keep refreshing while anything is active. */
+  touchOwnerHeartbeat() {
+    if (!this.ownerTimer && !this.shutdownAbandoned) {
+      this.ownerTimer = setInterval(() => this.touchOwnerHeartbeat(), OWNER_HEARTBEAT_MS);
+      this.ownerTimer.unref?.();
+    }
+    this.ownerChain = this.ownerChain.then(() => this.writeOwnerFiles()).catch(() => {});
+    return this.ownerChain;
+  }
+
+  async writeOwnerFiles() {
+    const groups = this.activeTempPathsByDir();
+    const written = new Set();
+    for (const { dir, names } of groups.values()) {
+      if (path.basename(dir).toLowerCase() !== path.basename(paths.tempDirFor('x')).toLowerCase()) continue;
+      const ownerPath = path.join(dir, `rp4-owner-${this.instanceId}.json`);
+      const tmpPath = `${ownerPath}.${crypto.randomUUID()}.tmp`;
+      const body = JSON.stringify({
+        version: 1,
+        instanceId: this.instanceId,
+        pid: process.pid,
+        updatedAt: new Date().toISOString(),
+        names: [...names]
+      });
+      try {
+        await fs.writeFile(tmpPath, body, { encoding: 'utf8', flag: 'wx' });
+        await retryTransient(() => fs.rename(tmpPath, ownerPath));
+        written.add(ownerPath);
+      } catch {
+        await fs.rm(tmpPath, { force: true }).catch(() => {});
+        // Keep the previous owner file, if any; it still protects the older names.
+        if (this.ownerFiles.has(ownerPath)) written.add(ownerPath);
+      }
+    }
+    for (const stale of this.ownerFiles) {
+      if (!written.has(stale)) await fs.rm(stale, { force: true }).catch(() => {});
+    }
+    this.ownerFiles = written;
+    if (!groups.size && this.ownerTimer) {
+      clearInterval(this.ownerTimer);
+      this.ownerTimer = null;
+    }
+  }
+
+  async stopOwnerHeartbeat() {
+    if (this.ownerTimer) clearInterval(this.ownerTimer);
+    this.ownerTimer = null;
+    await this.ownerChain.catch(() => {});
+    for (const ownerPath of this.ownerFiles) await fs.rm(ownerPath, { force: true }).catch(() => {});
+    this.ownerFiles = new Set();
+  }
+
+  /**
+   * Reads other instances' owner files in the temp dir. Names a live owner lists are
+   * protected; names a dead owner listed are known orphans that need no age wait.
+   */
+  async readTempOwnership(tempDir, entries) {
+    const protectedNames = new Set();
+    const orphanNames = new Set();
+    const deadOwners = [];
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const fullPath = path.join(tempDir, entry.name);
+      if (OWNER_TMP_PATTERN.test(entry.name)) {
+        const stats = await statFile(fullPath);
+        if (stats && Date.now() - stats.mtimeMs > OWNER_STALE_MS) {
+          await fs.rm(fullPath, { force: true }).catch(() => {});
+        }
+        continue;
+      }
+      const match = OWNER_FILE_PATTERN.exec(entry.name);
+      if (!match || match[1].toLowerCase() === this.instanceId.toLowerCase()) continue;
+      let data;
+      let stats;
+      try {
+        stats = await statFile(fullPath);
+        const opened = await openOwnedRegularFile(tempDir, fullPath, 'r');
+        try {
+          if (opened.stats.size > BigInt(MAX_OWNER_FILE_BYTES)) continue;
+          data = JSON.parse(await opened.handle.readFile('utf8'));
+        } finally {
+          await opened.handle.close().catch(() => {});
+        }
+      } catch {
+        // Unreadable: treat its files like any unlisted file (age rule only).
+        continue;
+      }
+      if (!stats || !data || typeof data !== 'object') continue;
+      const names = (Array.isArray(data.names) ? data.names : [])
+        .filter((name) => typeof name === 'string' && name.startsWith('rp4-')
+          && path.basename(name) === name)
+        .slice(0, 10000)
+        .map((name) => name.toLowerCase());
+      const fresh = Date.now() - stats.mtimeMs < OWNER_STALE_MS;
+      const alive = fresh && processAlive(data.pid);
+      for (const name of names) (alive ? protectedNames : orphanNames).add(name);
+      if (!alive) deadOwners.push({ filePath: fullPath, names });
+    }
+    for (const name of protectedNames) orphanNames.delete(name);
+    return { protectedNames, orphanNames, deadOwners };
   }
 
   sessionTempPaths(session) {
@@ -1534,6 +1678,10 @@ class RecordingManager {
     const recovered = [...artifactRecovery.recovered];
     const failed = [...artifactRecovery.failed];
     let removed = 0;
+    const ownership = await this.readTempOwnership(tempDir, entries);
+    const ownedElsewhere = (filePath) => ownership.protectedNames.has(path.basename(filePath).toLowerCase());
+    const tooYoung = (filePath, stats) => !ownership.orphanNames.has(path.basename(filePath).toLowerCase())
+      && maxAgeMs > 0 && Date.now() - stats.mtimeMs < maxAgeMs;
 
     // Clip concatenation writes a small FFmpeg list file beside its output and removes
     // it when FFmpeg ends. A crash in between leaves the list behind; it holds only the
@@ -1542,9 +1690,9 @@ class RecordingManager {
       if (!entry.isFile() || !CONCAT_LIST_PATTERN.test(entry.name)) continue;
       const fullPath = path.join(tempDir, entry.name);
       const outputPath = fullPath.replace(/\.concat-[0-9a-f-]{36}\.txt$/i, '');
-      if (this.isActiveTempPath(outputPath)) continue;
+      if (this.isActiveTempPath(outputPath) || ownedElsewhere(outputPath) || ownedElsewhere(fullPath)) continue;
       const stats = await statFile(fullPath);
-      if (!stats || (maxAgeMs > 0 && Date.now() - stats.mtimeMs < maxAgeMs)) continue;
+      if (!stats || tooYoung(fullPath, stats)) continue;
       try {
         await fs.rm(fullPath, { force: true });
         removed += 1;
@@ -1561,12 +1709,12 @@ class RecordingManager {
       if (!match || !entry.isFile()) continue;
       const fullPath = path.join(tempDir, entry.name);
       if (artifactRecovery.pendingPaths.has(canonicalPathKey(fullPath))) continue;
-      if (this.isActiveTempPath(fullPath)) continue;
+      if (this.isActiveTempPath(fullPath) || ownedElsewhere(fullPath)) continue;
       const manifestPath = path.join(tempDir, `rp4-${match[1]}.lossless.json`);
       if (await paths.pathExists(manifestPath)) continue;
 
       const stats = await statFile(fullPath);
-      if (!stats || (maxAgeMs > 0 && Date.now() - stats.mtimeMs < maxAgeMs)) continue;
+      if (!stats || tooYoung(fullPath, stats)) continue;
       let validationFailure = null;
       try {
         await ffmpeg.validateMedia(fullPath);
@@ -1601,7 +1749,7 @@ class RecordingManager {
       if ((!normalMatch && !repairMatch) || !entry.isFile()) continue;
       const fullPath = path.join(tempDir, entry.name);
       if (artifactRecovery.pendingPaths.has(canonicalPathKey(fullPath))) continue;
-      if (this.isActiveTempPath(fullPath)) continue;
+      if (this.isActiveTempPath(fullPath) || ownedElsewhere(fullPath)) continue;
       const isRepair = Boolean(repairMatch);
       const sessionUuid = normalMatch?.[1] || repairMatch[1];
       const extension = (normalMatch?.[2] || repairMatch[4]).toLowerCase();
@@ -1618,7 +1766,7 @@ class RecordingManager {
 
       const stats = await statFile(fullPath);
       if (!stats) continue;
-      if (maxAgeMs > 0 && Date.now() - stats.mtimeMs < maxAgeMs) continue;
+      if (tooYoung(fullPath, stats)) continue;
 
       // Anything with real content is salvaged into the recordings folder instead of
       // being deleted, so an interrupted take is never silently thrown away.
@@ -1694,7 +1842,7 @@ class RecordingManager {
       const match = /^rp4-([0-9a-f-]{36})\.lossless\.json$/i.exec(entry.name);
       if (!match || !entry.isFile()) continue;
       const manifestPath = path.join(tempDir, entry.name);
-      if (this.isActiveTempPath(manifestPath)) continue;
+      if (this.isActiveTempPath(manifestPath) || ownedElsewhere(manifestPath)) continue;
       const rawPath = path.join(tempDir, `rp4-${match[1]}.lossless.raw`);
       const audioPath = path.join(tempDir, `rp4-${match[1]}.lossless.pcm`);
       try {
@@ -1920,7 +2068,7 @@ class RecordingManager {
       const existing = [];
       for (const candidate of candidates) {
         const stats = await statFile(candidate);
-        if (stats && !(maxAgeMs > 0 && Date.now() - stats.mtimeMs < maxAgeMs)) existing.push(candidate);
+        if (stats && !ownedElsewhere(candidate) && !tooYoung(candidate, stats)) existing.push(candidate);
       }
       if (!existing.length) continue;
       const quarantine = path.join(tempDir, 'recovery-quarantine');
@@ -1941,6 +2089,15 @@ class RecordingManager {
         error: '복구 정보가 없는 무압축 원본을 recovery-quarantine 폴더에 보존했습니다.'
       });
     }
+
+      // A dead owner's file has done its job once nothing it listed is left.
+      for (const owner of ownership.deadOwners) {
+        const left = [];
+        for (const name of owner.names) {
+          if (await paths.pathExists(path.join(tempDir, name))) left.push(name);
+        }
+        if (!left.length) await fs.rm(owner.filePath, { force: true }).catch(() => {});
+      }
 
       return { removed, recovered, failed };
     } finally {
@@ -2032,6 +2189,8 @@ class RecordingManager {
         startedAt: new Date().toISOString()
       }
     });
+
+    this.touchOwnerHeartbeat();
 
     return {
       sessionId,
@@ -2194,6 +2353,8 @@ class RecordingManager {
         startedAt: new Date().toISOString()
       }
     });
+
+    this.touchOwnerHeartbeat();
 
     return {
       sessionId,
@@ -2361,6 +2522,8 @@ class RecordingManager {
           if (this.finalizing.get(payload.sessionId)?.promise === promise) {
             this.finalizing.delete(payload.sessionId);
           }
+          // Drop this session's names from the owner file (or the file itself) now.
+          return this.touchOwnerHeartbeat();
         });
       entry.promise = promise;
       this.finalizing.set(payload.sessionId, entry);
@@ -2778,6 +2941,8 @@ class RecordingManager {
           if (this.finalizing.get(payload.sessionId)?.promise === promise) {
             this.finalizing.delete(payload.sessionId);
           }
+          // Drop this session's names from the owner file (or the file itself) now.
+          return this.touchOwnerHeartbeat();
         });
       entry.promise = promise;
       this.finalizing.set(payload.sessionId, entry);
@@ -3905,6 +4070,7 @@ class RecordingManager {
 
     await Promise.allSettled([...this.finalizing.values()].map((entry) => entry.promise));
     await Promise.allSettled([...this.screenshotJobs]);
+    await this.stopOwnerHeartbeat();
     await this.flushIndex().catch((error) => {
       this.emit('app:notice', {
         level: 'warn',
