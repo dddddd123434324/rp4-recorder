@@ -2930,15 +2930,30 @@ class RecordingManager {
     // start boundary rather than stream-copying from a preceding H.264 keyframe.
     if (session.forceRemux) {
       const staging = await recordingStagingPath(session.recordingsDir, targetFormat);
-      const recentDurationMs = Number(session.meta.trimRecentMs) || durationMs;
+      const requestedRecentMs = Number(session.meta.trimRecentMs) || durationMs;
       const endOffsetMs = Math.max(0, Number(session.meta.trimEndOffsetMs) || 0);
+      let recentDurationMs = requestedRecentMs;
       try {
         this.emit('recording:convert-progress', { phase: 'clip', ratio: 0 });
         const progress = (ratio) => this.emit('recording:convert-progress', { phase: 'clip', ratio });
 
+        // The renderer estimates the window from wall-clock epoch times, which run ahead of
+        // the encoded timeline (each epoch switch loses a few frames). Measure what was
+        // actually encoded so a buffer shorter than the target is not rejected as "too
+        // short" and the saved duration matches the file.
+        const fps = Math.max(1, Math.min(240, Number(session.meta.fps) || 60));
+        const contentEndMs = await ffmpeg.measureStreamEndMs(session.tempPath, {
+          frameMs: 1000 / fps,
+          jobId: `clip:${session.baseName}`
+        });
+        if (contentEndMs > endOffsetMs) {
+          recentDurationMs = Math.max(1, Math.min(requestedRecentMs, Math.round(contentEndMs - endOffsetMs)));
+        }
+
         await ffmpeg.trimRecentPrecisely(session.tempPath, staging, {
           durationMs: recentDurationMs,
           endOffsetMs,
+          knownEndMs: contentEndMs,
           fps: session.meta.fps,
           bitrateMbps: session.meta.bitrateMbps,
           audioBitrateKbps: session.meta.audioBitrateKbps,

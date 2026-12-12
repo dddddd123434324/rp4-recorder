@@ -562,10 +562,14 @@ async function measureStreamEndMs(inputPath, { frameMs = 1000 / 30, jobId, timeo
 }
 
 /** Input-side seek arguments for "the last N seconds, ending endOffset before the end". */
-async function recentSeekArgs(inputPath, durationMs, endOffsetMs, { fps, jobId, timeoutMs } = {}) {
+async function recentSeekArgs(inputPath, durationMs, endOffsetMs, {
+  fps, knownEndMs, jobId, timeoutMs
+} = {}) {
   const windowMs = Math.max(0, Number(durationMs) || 0) + Math.max(0, Number(endOffsetMs) || 0);
   const frameMs = Number(fps) > 0 ? 1000 / Math.max(1, Math.min(240, Number(fps))) : undefined;
-  const endMs = await measureStreamEndMs(inputPath, { frameMs, jobId, timeoutMs });
+  const endMs = Number(knownEndMs) > 0
+    ? Number(knownEndMs)
+    : await measureStreamEndMs(inputPath, { frameMs, jobId, timeoutMs });
   if (endMs > 0) return ['-ss', (Math.max(0, endMs - windowMs) / 1000).toFixed(3)];
   return ['-sseof', `-${(windowMs / 1000).toFixed(3)}`];
 }
@@ -657,7 +661,7 @@ async function trimRecentPrecisely(inputPath, outputPath, options = {}) {
   const webm = extension === '.webm';
 
   const seekArgs = await recentSeekArgs(inputPath, durationMs, options.endOffsetMs, {
-    fps, jobId: options.jobId, timeoutMs: options.timeoutMs
+    fps, knownEndMs: options.knownEndMs, jobId: options.jobId, timeoutMs: options.timeoutMs
   });
   await fs.rm(outputPath, { force: true });
   await run([
@@ -733,6 +737,7 @@ async function transcodeToMp4(inputPath, outputPath, options = {}) {
 
 module.exports = {
   withInputProtocolWhitelist,
+  measureStreamEndMs,
   resolveExecutable,
   DEFAULT_CANCEL_TIMEOUT_MS,
   MIN_JOB_TIMEOUT_MS,
