@@ -2944,6 +2944,34 @@ class RecordingManager {
       }
     }
 
+    if (recordedContainer === 'webm' && targetFormat === 'webm' && !session.segmentedClip) {
+      // MediaRecorder writes WebM as a live stream with no duration and no cue index, so
+      // players cannot show the length or seek well. A stream-copy pass adds both. If it
+      // fails, the recording is saved exactly as recorded, as before.
+      const staging = await recordingStagingPath(session.recordingsDir, 'webm');
+      this.addFinalizingPath(session.sessionId, staging);
+      try {
+        this.emit('recording:convert-progress', { phase: 'remux', ratio: 0 });
+        await ffmpeg.remux(session.tempPath, staging, {
+          totalDurationMs: durationMs,
+          requireAudio: expectsAudio,
+          onProgress: (ratio) => this.emit('recording:convert-progress', { phase: 'remux', ratio })
+        });
+        await ffmpeg.validateMedia(staging, { expectedDurationMs: durationMs, requireAudio: expectsAudio });
+        const committed = await commitArtifact(staging, 'webm', [session.tempPath]);
+        return {
+          filePath: committed.target,
+          format: 'webm',
+          converted: false,
+          optimizable: false,
+          cleanupPending: committed.cleanupPending,
+          journalPath: committed.journalPath
+        };
+      } catch {
+        await fs.rm(staging, { force: true }).catch(() => {});
+      }
+    }
+
     if (recordedContainer === targetFormat) {
       const committed = await commitArtifact(session.tempPath, targetFormat);
       return {
