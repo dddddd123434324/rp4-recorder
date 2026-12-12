@@ -420,6 +420,7 @@
     const primary = screens.find((source) => source.display?.primary) || screens[0];
     if (!primary) {
       RP4.ui.setStatus('소스 없음', '캡처 가능한 화면을 찾지 못했습니다.', 'warn');
+      RP4.ui.showToast('캡처 가능한 화면을 찾지 못했습니다.');
       return;
     }
     await chooseSource(primary, 'screen', { allowBusy: true });

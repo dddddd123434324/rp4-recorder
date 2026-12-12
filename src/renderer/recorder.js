@@ -991,6 +991,7 @@
         if (RP4.lifecycle.isCurrent(context.operationId, 'idle') && !state.recording) {
           if (!saved) {
             RP4.ui.setStatus('저장 취소', '기록된 데이터가 없습니다.', 'warn');
+            RP4.ui.showToast('기록된 데이터가 없습니다.');
           } else if (saved.status === 'partial') {
             RP4.ui.setStatus('부분 저장됨', saved.name, 'warn');
             RP4.ui.showToast(`무압축 녹화 일부만 저장했습니다: ${saved.name}`);
@@ -1045,6 +1046,7 @@
         if (RP4.lifecycle.isCurrent(context.operationId, 'idle') && !state.recording) {
           if (!saved) {
             RP4.ui.setStatus('저장 취소', '기록된 데이터가 없습니다.', 'warn');
+            RP4.ui.showToast('기록된 데이터가 없습니다.');
           } else if (saved.status === 'partial') {
             RP4.ui.setStatus('부분 저장됨', saved.name, 'warn');
             RP4.ui.showToast(`녹화 오류로 일부만 저장했습니다: ${saved.name}`);

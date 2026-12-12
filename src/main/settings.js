@@ -7,12 +7,14 @@ const crypto = require('node:crypto');
 const paths = require('./paths');
 const { retryTransient } = require('./fs-retry');
 
+// Alt+Shift keeps the defaults clear of Ctrl+Shift+S/C/V (save as, copy, paste as plain
+// text) in other programs, and of Ctrl+Alt, which is AltGr on many keyboard layouts.
 const DEFAULT_HOTKEYS = {
-  recordToggle: 'CommandOrControl+Shift+R',
-  pauseToggle: 'CommandOrControl+Shift+P',
-  screenshot: 'CommandOrControl+Shift+S',
-  clipToggle: 'CommandOrControl+Shift+C',
-  clipSave: 'CommandOrControl+Shift+V'
+  recordToggle: 'Alt+Shift+R',
+  pauseToggle: 'Alt+Shift+P',
+  screenshot: 'Alt+Shift+S',
+  clipToggle: 'Alt+Shift+C',
+  clipSave: 'Alt+Shift+V'
 };
 const HOTKEY_ACTIONS = Object.keys(DEFAULT_HOTKEYS);
 

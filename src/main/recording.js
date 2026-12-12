@@ -37,6 +37,10 @@ const MAX_RECORDING_DURATION_MS = 24 * 60 * 60 * 1000;
 const VERIFICATION_CONCURRENCY = 1;
 const VERIFICATION_SHUTDOWN_TIMEOUT_MS = 5000;
 const UUID_PATTERN = '[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
+const CONCAT_LIST_PATTERN = new RegExp(
+  `^rp4-${UUID_PATTERN}\\.part\\.(?:webm|mp4|mkv)\\.concat-${UUID_PATTERN}\\.txt$`,
+  'i'
+);
 const OPTIMIZING_FILE_PATTERN = new RegExp(
   `^(.*\\.mp4)\\.optimizing-(${UUID_PATTERN})\\.mp4$`,
   'i'
@@ -1410,6 +1414,24 @@ class RecordingManager {
     const recovered = [...artifactRecovery.recovered];
     const failed = [...artifactRecovery.failed];
     let removed = 0;
+
+    // Clip concatenation writes a small FFmpeg list file beside its output and removes
+    // it when FFmpeg ends. A crash in between leaves the list behind; it holds only the
+    // segment paths and is never needed again.
+    for (const entry of entries) {
+      if (!entry.isFile() || !CONCAT_LIST_PATTERN.test(entry.name)) continue;
+      const fullPath = path.join(tempDir, entry.name);
+      const outputPath = fullPath.replace(/\.concat-[0-9a-f-]{36}\.txt$/i, '');
+      if (this.isActiveTempPath(outputPath)) continue;
+      const stats = await statFile(fullPath);
+      if (!stats || (maxAgeMs > 0 && Date.now() - stats.mtimeMs < maxAgeMs)) continue;
+      try {
+        await fs.rm(fullPath, { force: true });
+        removed += 1;
+      } catch {
+        // Harmless leftover; the next startup tries again.
+      }
+    }
 
     // A crash can leave FFmpeg's same-volume staging AVI behind. If its raw manifest
     // still exists, the lossless recovery pass below rebuilds it deterministically.
