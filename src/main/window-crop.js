@@ -25,6 +25,11 @@ const paths = require('./paths');
 const READY_TOKEN = 'RP4:READY';
 const RESPONSE_PREFIX = 'RP4:';
 const READY_TIMEOUT_MS = 20000;
+// Policy (AllSigned, AppLocker, Constrained Language Mode) can stop the helper from ever
+// starting. Back off between attempts and give up for the session after a few failures,
+// instead of rewriting the script and relaunching PowerShell on every 500 ms crop poll.
+const MAX_HOST_START_FAILURES = 3;
+const HOST_RETRY_BASE_MS = 2000;
 const REQUEST_TIMEOUT_MS = 4000;
 
 const HOST_SCRIPT = `
@@ -220,6 +225,13 @@ class WindowCropService {
     this.generation = 0;
     this.disposed = false;
     this.unsupported = process.platform !== 'win32';
+    this.startFailures = 0;
+    this.nextStartAt = 0;
+  }
+
+  /** True once the helper failed to start often enough that it is off for this session. */
+  isUnavailable() {
+    return this.startFailures >= MAX_HOST_START_FAILURES;
   }
 
   async hostScriptPath() {
@@ -252,6 +264,7 @@ class WindowCropService {
   async ensureHost() {
     if (this.unsupported || this.disposed) return null;
     if (this.ready) return this.ready;
+    if (this.isUnavailable() || Date.now() < this.nextStartAt) return null;
 
     const generation = ++this.generation;
     const ready = (async () => {
@@ -358,11 +371,15 @@ class WindowCropService {
         return null;
       }
 
+      this.startFailures = 0;
+      this.nextStartAt = 0;
       return child;
     })().catch(() => {
       if (this.generation === generation) {
         this.ready = null;
       }
+      this.startFailures += 1;
+      this.nextStartAt = Date.now() + HOST_RETRY_BASE_MS * 2 ** (this.startFailures - 1);
       return null;
     });
 

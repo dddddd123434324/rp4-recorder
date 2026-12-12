@@ -4,7 +4,11 @@ const { spawn } = require('node:child_process');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const os = require('node:os');
 
+// ffmpeg-static returns process.env.FFMPEG_BIN when it is set. A variable left behind by
+// another tool would silently swap the bundled, tested binary for an unknown one.
+delete process.env.FFMPEG_BIN;
 const ffmpegStaticPath = require('ffmpeg-static');
 
 /**
@@ -73,6 +77,22 @@ function progressStallTimeoutMs(args = [], writtenBytes = 0) {
   );
 }
 
+// Background work that must not compete with a recording's encoder for CPU and disk.
+const BACKGROUND_JOB_PREFIXES = ['verify:', 'optimize:', 'thumbnail:', 'recover:'];
+
+function isBackgroundJob(jobId) {
+  return typeof jobId === 'string' && BACKGROUND_JOB_PREFIXES.some((prefix) => jobId.startsWith(prefix));
+}
+
+function lowerProcessPriority(pid) {
+  if (!pid) return;
+  try {
+    os.setPriority(pid, os.constants.priority.PRIORITY_BELOW_NORMAL);
+  } catch {
+    // Not fatal: the job still runs at normal priority.
+  }
+}
+
 function timeoutError(timeoutMs, { stalled = false } = {}) {
   const error = new Error(stalled
     ? `FFmpeg 작업 진행이 ${Math.ceil(timeoutMs / 1000)}초 동안 멈췄습니다.`
@@ -127,7 +147,8 @@ function run(args, {
     error.code = 'DUPLICATE_JOB_ID';
     return Promise.reject(error);
   }
-  const fullArgs = ['-hide_banner', '-nostdin', '-nostats', '-progress', 'pipe:1', ...args];
+  // Errors only: info-level stderr used to fill the 8 KB tail kept for error messages.
+  const fullArgs = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-nostats', '-progress', 'pipe:1', ...args];
   const effectiveTimeoutMs = resolveTimeoutMs(totalDurationMs, timeoutMs, inputBytes);
 
   return new Promise((resolve, reject) => {
@@ -135,6 +156,7 @@ function run(args, {
       windowsHide: true,
       stdio: [typeof feedStdin === 'function' ? 'pipe' : 'ignore', 'pipe', 'pipe']
     });
+    if (isBackgroundJob(jobId)) lowerProcessPriority(child.pid);
 
     let cancelled = false;
     let timedOut = false;
@@ -446,13 +468,14 @@ async function concatSegments(inputPaths, outputPath, options = {}) {
   try {
     const args = [
       '-y',
+      // +genpts is an input flag; after -i it applied to the output and had no effect.
+      '-fflags', '+genpts',
       '-f', 'concat',
       '-safe', '0',
       '-i', listPath,
       '-map', '0:v:0',
       '-map', options.requireAudio ? '0:a:0' : '0:a?',
-      '-c', 'copy',
-      '-fflags', '+genpts'
+      '-c', 'copy'
     ];
     if (path.extname(outputPath).toLowerCase() === '.mp4') {
       args.push('-movflags', '+faststart');
@@ -655,6 +678,7 @@ module.exports = {
   MIN_PROCESSING_BYTES_PER_SECOND,
   resolveTimeoutMs,
   progressStallTimeoutMs,
+  isBackgroundJob,
   writeToStream,
   waitForClose,
   run,
