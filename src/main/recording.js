@@ -2725,7 +2725,12 @@ class RecordingManager {
     try {
       // One flush per recording (not per chunk): the file is committed and indexed as
       // complete right after this, so it must not survive a power loss as zero-filled data.
-      await session.handle.sync().catch(() => {});
+      // A failed flush must never skip the close, so guard the call itself too.
+      try {
+        await session.handle.sync?.();
+      } catch {
+        // Best effort: the close below still reports a real write failure.
+      }
       await session.handle.close();
     } catch (error) {
       const message = `녹화 파일을 닫는 중 오류가 발생했습니다. ${error?.message || error}`;
