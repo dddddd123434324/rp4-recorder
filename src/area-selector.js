@@ -252,6 +252,9 @@ function handleKey(event) {
 }
 
 async function init() {
+  // Escape must work even if loading the display data fails: this window is a
+  // transparent, always-on-top overlay across every monitor.
+  window.addEventListener('keydown', handleKey);
   const data = await window.rp4Area.getDisplayData();
   virtualBounds = data.virtualBounds;
   displayList = data.displays || [];
@@ -270,7 +273,6 @@ async function init() {
   window.addEventListener('pointerdown', beginPointer);
   window.addEventListener('pointermove', movePointer);
   window.addEventListener('pointerup', finishPointer);
-  window.addEventListener('keydown', handleKey);
   applyButton.addEventListener('click', applySelection);
   cancelButton.addEventListener('click', cancelSelection);
   fillDisplayButton.addEventListener('click', fillDisplay);
@@ -278,4 +280,7 @@ async function init() {
 
 }
 
-void init();
+init().catch((error) => {
+  console.error(error);
+  cancelSelection();
+});

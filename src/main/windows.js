@@ -196,7 +196,10 @@ async function drainRecordings(win, recordingManager, {
 } = {}) {
   const hardDeadline = Date.now() + Math.max(1, maxTotalMs);
   const requestId = crypto.randomUUID();
-  let rendererReady = !win || win.isDestroyed();
+  // Without a renderer nothing will ever stop the sessions, so waiting for them to close
+  // only burned the whole drain timeout before abandoning data that was already on disk.
+  const rendererUnavailable = !win || win.isDestroyed();
+  let rendererReady = rendererUnavailable;
   let rendererAccepted = rendererReady;
 
   if (win && !win.isDestroyed()) {
@@ -302,20 +305,25 @@ async function drainRecordings(win, recordingManager, {
   }
 
   const deadline = Math.min(Date.now() + timeoutMs, hardDeadline);
-  while (recordingManager.hasActiveSessions() && Date.now() < deadline) {
+  while (!rendererUnavailable && recordingManager.hasActiveSessions() && Date.now() < deadline) {
     await sleep(150);
   }
 
   // The hard deadline covers renderer stop, write chains and finalization. On timeout we
   // leave app-owned temp files/journals intact for startup recovery instead of hanging.
-  const timedOut = !rendererReady || recordingManager.hasActiveSessions();
+  const timedOut = !rendererReady
+    || (!rendererUnavailable && recordingManager.hasActiveSessions());
   let saved = [];
   let finalizationTimedOut = timedOut;
   if (!timedOut) {
     let timer;
     const remainingMs = Math.max(0, hardDeadline - Date.now());
     const result = await Promise.race([
-      recordingManager.finalizeAllSessions({ failureReason: null })
+      recordingManager.finalizeAllSessions({
+        failureReason: rendererUnavailable
+          ? (timeoutFailureReason || '화면 처리 프로세스가 종료되어 녹화를 중지했습니다.')
+          : null
+      })
         .then((value) => ({ completed: true, value })),
       new Promise((resolve) => {
         timer = setTimeout(() => resolve({ completed: false, value: [] }), remainingMs);
@@ -435,6 +443,8 @@ async function confirmClipSaveFailure(win, error, language = 'ko') {
  * Full-desktop region selector. The previous version only ever covered the primary
  * display, so a region on a second monitor could not be selected at all.
  */
+const AREA_SELECTOR_MAX_LIFETIME_MS = 10 * 60 * 1000;
+
 function selectDesktopArea({ isSmoke } = {}) {
   if (isSmoke) return Promise.resolve(null);
   if (selectDesktopArea.current) {
@@ -503,6 +513,11 @@ function selectDesktopArea({ isSmoke } = {}) {
     ipcMain.on('area-selector:complete', onComplete);
     ipcMain.on('area-selector:cancel', onCancel);
     win.on('closed', () => finish(null));
+    // A crashed or hung overlay would otherwise keep swallowing input on every monitor.
+    win.webContents.on('render-process-gone', () => finish(null));
+    win.on('unresponsive', () => finish(null));
+    const lifetimeTimer = setTimeout(() => finish(null), AREA_SELECTOR_MAX_LIFETIME_MS);
+    win.once('closed', () => clearTimeout(lifetimeTimer));
 
     void win.loadFile(path.join(SRC_DIR, 'area-selector.html')).catch(() => finish(null));
     win.once('ready-to-show', () => {
