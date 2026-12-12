@@ -533,6 +533,43 @@ async function remuxH264ToMp4(inputPath, outputPath, options = {}) {
   });
 }
 
+/**
+ * MediaRecorder WebM/fragmented MP4 has no Duration and no Cues, so `-sseof` makes FFmpeg
+ * guess the end from the bitrate. On a buffer whose bitrate varies, that guess can start a
+ * "recent" clip seconds or minutes early and leak older footage. Measure the real end by a
+ * fast stream-copy demux of the video track, then seek forward from the start instead.
+ */
+async function measureStreamEndMs(inputPath, { frameMs = 1000 / 30, jobId, timeoutMs } = {}) {
+  try {
+    const result = await run([
+      '-i', inputPath,
+      '-map', '0:v:0',
+      '-map', '0:a?',
+      '-c', 'copy',
+      '-f', 'null',
+      '-'
+    ], { captureProgress: true, jobId, timeoutMs });
+    const microseconds = Number(result?.progress?.out_time_us ?? result?.progress?.out_time_ms);
+    if (!Number.isFinite(microseconds) || microseconds <= 0) return 0;
+    // out_time is where the last packet starts. Add one frame so the window ends where
+    // that frame ends; erring late only shortens the clip, never reaches further back.
+    const margin = Math.max(1, Math.min(250, Number(frameMs) || 1000 / 30));
+    return microseconds / 1000 + margin;
+  } catch (error) {
+    if (error?.code === 'CANCELLED') throw error;
+    return 0;
+  }
+}
+
+/** Input-side seek arguments for "the last N seconds, ending endOffset before the end". */
+async function recentSeekArgs(inputPath, durationMs, endOffsetMs, { fps, jobId, timeoutMs } = {}) {
+  const windowMs = Math.max(0, Number(durationMs) || 0) + Math.max(0, Number(endOffsetMs) || 0);
+  const frameMs = Number(fps) > 0 ? 1000 / Math.max(1, Math.min(240, Number(fps))) : undefined;
+  const endMs = await measureStreamEndMs(inputPath, { frameMs, jobId, timeoutMs });
+  if (endMs > 0) return ['-ss', (Math.max(0, endMs - windowMs) / 1000).toFixed(3)];
+  return ['-sseof', `-${(windowMs / 1000).toFixed(3)}`];
+}
+
 /** Extracts the most recent interval from one complete MediaRecorder stream. */
 async function trimRecent(inputPath, outputPath, {
   durationMs,
@@ -543,10 +580,12 @@ async function trimRecent(inputPath, outputPath, {
   requireAudio = false
 } = {}) {
   const seconds = Math.max(0.1, Number(durationMs) / 1000 || 0.1);
-  const seekSeconds = seconds + Math.max(0, Number(endOffsetMs) || 0) / 1000;
+  const seekArgs = await recentSeekArgs(inputPath, seconds * 1000, endOffsetMs, {
+    jobId, timeoutMs
+  });
   const args = [
     '-y',
-    '-sseof', `-${seekSeconds.toFixed(3)}`,
+    ...seekArgs,
     '-fflags', '+genpts',
     '-i', inputPath,
     '-t', seconds.toFixed(3),
@@ -573,13 +612,15 @@ async function trimRecent(inputPath, outputPath, {
 async function trimRecentToMp4(inputPath, outputPath, options = {}) {
   const durationMs = Math.max(100, Number(options.durationMs) || 100);
   const seconds = durationMs / 1000;
-  const seekSeconds = seconds + Math.max(0, Number(options.endOffsetMs) || 0) / 1000;
   const audioBitrateKbps = Math.max(64, Math.min(320, Number(options.audioBitrateKbps) || 192));
 
+  const seekArgs = await recentSeekArgs(inputPath, durationMs, options.endOffsetMs, {
+    jobId: options.jobId, timeoutMs: options.timeoutMs
+  });
   await fs.rm(outputPath, { force: true });
   await run([
     '-y',
-    '-sseof', `-${seekSeconds.toFixed(3)}`,
+    ...seekArgs,
     '-fflags', '+genpts',
     '-i', inputPath,
     '-t', seconds.toFixed(3),
@@ -607,7 +648,6 @@ async function trimRecentToMp4(inputPath, outputPath, options = {}) {
 async function trimRecentPrecisely(inputPath, outputPath, options = {}) {
   const durationMs = Math.max(1, Number(options.durationMs) || 1);
   const seconds = durationMs / 1000;
-  const seekSeconds = seconds + Math.max(0, Number(options.endOffsetMs) || 0) / 1000;
   const extension = path.extname(outputPath).toLowerCase();
   const fps = Math.max(1, Math.min(240, Number(options.fps) || 60));
   const bitrateMbps = Math.max(1, Number(options.bitrateMbps) || 10);
@@ -616,10 +656,13 @@ async function trimRecentPrecisely(inputPath, outputPath, options = {}) {
     .includes(options.encoderPreset) ? options.encoderPreset : 'veryfast';
   const webm = extension === '.webm';
 
+  const seekArgs = await recentSeekArgs(inputPath, durationMs, options.endOffsetMs, {
+    fps, jobId: options.jobId, timeoutMs: options.timeoutMs
+  });
   await fs.rm(outputPath, { force: true });
   await run([
     '-y',
-    '-sseof', `-${seekSeconds.toFixed(3)}`,
+    ...seekArgs,
     '-i', inputPath,
     '-t', seconds.toFixed(3),
     '-map', '0:v:0',
@@ -658,7 +701,9 @@ async function transcodeToMp4(inputPath, outputPath, options = {}) {
   const recentDurationMs = Number(options.recentDurationMs);
   const recentEndOffsetMs = Math.max(0, Number(options.recentEndOffsetMs) || 0);
   if (Number.isFinite(recentDurationMs) && recentDurationMs > 0) {
-    inputArgs.push('-sseof', `-${((recentDurationMs + recentEndOffsetMs) / 1000).toFixed(3)}`);
+    inputArgs.push(...await recentSeekArgs(inputPath, recentDurationMs, recentEndOffsetMs, {
+      fps, jobId: options.jobId, timeoutMs: options.timeoutMs
+    }));
   }
 
   await fs.rm(outputPath, { force: true });
