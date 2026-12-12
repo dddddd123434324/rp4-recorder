@@ -21,6 +21,7 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - run: npm run verify:ffmpeg
       - run: npm test
 
   package:
@@ -35,6 +36,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run dist
+      - run: node scripts/verify-ffmpeg.js dist/win-unpacked
       - run: npm run smoke:packaged
       - name: Verify release artifacts
         shell: pwsh
@@ -58,6 +60,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run dist:store
+      - run: node scripts/verify-ffmpeg.js dist-store/win-unpacked
       - name: Verify Store artifact
         shell: pwsh
         run: |
