@@ -43,7 +43,7 @@
    * leak a live capture (leaving the screen-capture indicator lit).
    */
   async function startPreview() {
-    if (!state.selectedSource || RP4.lifecycle.isBusy()) return;
+    if (!state.selectedSource || RP4.lifecycle.isBusy() || state.windowHidden) return;
 
     const generation = ++state.previewGeneration;
     cleanupPreview();
@@ -778,6 +778,10 @@
             failRecording(context, new Error('캡처 소스가 종료되었습니다.'));
           }
         }, { once: true });
+      }
+      // A source that ended during start-up never fires 'ended' for these listeners.
+      if (capture.stream.getTracks().some((track) => track.readyState === 'ended')) {
+        failRecording(context, new Error('캡처 소스가 종료되었습니다.'));
       }
 
       RP4.app.updateRecordingUi();

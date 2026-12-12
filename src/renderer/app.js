@@ -936,6 +936,9 @@
     });
 
     window.rp4.onWindowVisibility(({ visible } = {}) => {
+      // Remembered even while busy, so finishing a hotkey recording in the tray does
+      // not reopen the preview capture behind a hidden window.
+      state.windowHidden = visible === false;
       const idle = !state.recording && !state.startingRecording && !state.clip
         && !state.clipSaving && !state.clipStartPromise;
       if (!idle) return;

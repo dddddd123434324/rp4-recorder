@@ -15,6 +15,7 @@ window.RP4 = window.RP4 || {};
     sources: [],
     selectedSource: null,
     selectedMode: 'screen',
+    windowHidden: false,
     modalMode: 'screen',
     modalGeneration: 0,
     sourceSelectionGeneration: 0,

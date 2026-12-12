@@ -216,8 +216,6 @@
     '컨테이너 정리 중': 'Finalizing Container',
     '저장 파일 검증 중': 'Verifying Saved File',
     'MP4 최적화 중 (백그라운드)': 'Optimizing MP4 (background)',
-    '초': 'sec',
-    '분': 'min',
     '현재 경로:': 'Current folder:',
     '저장 경로를 변경했습니다:': 'Save folder changed:',
     '스크린샷 저장:': 'Screenshot saved:',
@@ -319,11 +317,17 @@
   const originalAttributes = new WeakMap();
   let language = 'ko';
 
+  // Units are translated only as a standalone label or right after a number. Replacing
+  // every 초/분 inside other text turned file names like "부분" into "부min".
+  const UNIT_LABELS = { 초: 'sec', 분: 'min' };
+
   function translate(value) {
     if (language !== 'en' || value == null) return String(value ?? '');
     let output = String(value);
+    const trimmed = output.trim();
+    if (Object.hasOwn(UNIT_LABELS, trimmed)) return output.replace(trimmed, UNIT_LABELS[trimmed]);
     for (const [source, target] of replacements) output = output.replaceAll(source, target);
-    return output;
+    return output.replace(/(\d)(초|분)/g, (_match, digit, unit) => `${digit}${UNIT_LABELS[unit]}`);
   }
 
   function skipped(node) {
