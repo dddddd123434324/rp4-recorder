@@ -3498,7 +3498,7 @@ class RecordingManager {
     }
     this.emit('recording:verify', { filePath, state: 'start' });
     try {
-      await ffmpeg.validateMedia(filePath, {
+      const contract = await ffmpeg.validateMedia(filePath, {
         expectedDurationMs: durationMs,
         requireAudio,
         jobId: job.jobId
@@ -3518,7 +3518,17 @@ class RecordingManager {
           partial: false,
           outcome: meta.outcome === 'exact' ? 'exact' : meta.outcome,
           verificationPending: false,
-          failureReason: null
+          failureReason: null,
+          // Lets the optimizer skip a second full decode of this exact file.
+          ...(sourceIdentity && contract
+            ? {
+                verifiedContract: {
+                  durationMs: Number(contract.durationMs) || 0,
+                  frameCount: Number(contract.frameCount) || 0,
+                  identity: sourceIdentity
+                }
+              }
+            : {})
         });
       }
       this.emit('recording:verify', { filePath, state: 'done' });
@@ -3687,10 +3697,18 @@ class RecordingManager {
           }
           if (this.deletingFiles.has(jobKey)) continue;
           this.emit('recording:optimize', { filePath: job.filePath, state: 'start' });
-          const sourceContract = await ffmpeg.validateMedia(job.filePath, {
-            expectedDurationMs: job.durationMs,
-            jobId: this.optimizingJobId
-          }) || {};
+          // The verification pass already decoded this exact file (same identity), so its
+          // duration and frame count stand in for a second full decode.
+          const verified = ownership.meta.verifiedContract;
+          const reuseVerified = verified && Number(verified.frameCount) > 0
+            && normalizeStagedIdentity(verified.identity)
+            && await fileMatchesIdentity(job.filePath, verified.identity);
+          const sourceContract = reuseVerified
+            ? { durationMs: Number(verified.durationMs) || 0, frameCount: Number(verified.frameCount) }
+            : await ffmpeg.validateMedia(job.filePath, {
+              expectedDurationMs: job.durationMs,
+              jobId: this.optimizingJobId
+            }) || {};
           if (this.deletingFiles.has(jobKey)) continue;
           if (!(await fileMatchesIdentity(job.filePath, sourceIdentity))) {
             throw codedError('SOURCE_CHANGED', '최적화 검증 중 원본 파일이 변경되었습니다.');
@@ -3718,6 +3736,13 @@ class RecordingManager {
           if (after && before && after.size > before.size * 0.5) {
             const expectedDurationMs = sourceContract.durationMs || job.durationMs;
             const expectedFrames = sourceContract.frameCount || 0;
+            // Pin the remux output before decoding it. A same-directory rename keeps this
+            // identity, so proving the swapped-in file is still that unchanged file
+            // replaces a second full decode after the move.
+            const optimizedIdentity = await fileIdentity(optimized);
+            if (!optimizedIdentity) {
+              throw codedError('INVALID_REPLACEMENT_FILE', '교체할 최적화 파일을 확인할 수 없습니다.');
+            }
             await ffmpeg.validateMedia(optimized, {
               expectedDurationMs,
               expectedFrames,
@@ -3737,18 +3762,24 @@ class RecordingManager {
                 if (this.deletingFiles.has(jobKey)) {
                   throw codedError('CANCELLED', '파일 삭제 요청으로 최적화를 중단했습니다.');
                 }
-                await ffmpeg.validateMedia(filePath, {
-                  expectedDurationMs,
-                  expectedFrames,
-                  jobId: this.optimizingJobId
-                });
+                if (!(await fileMatchesIdentity(filePath, optimizedIdentity))) {
+                  // Not provably the validated file (e.g. a copy fallback): decode it.
+                  await ffmpeg.validateMedia(filePath, {
+                    expectedDurationMs,
+                    expectedFrames,
+                    jobId: this.optimizingJobId
+                  });
+                }
                 if (this.deletingFiles.has(jobKey)) {
                   throw codedError('CANCELLED', '파일 삭제 요청으로 최적화를 중단했습니다.');
                 }
               }
             });
             const meta = this.metadata.get(job.filePath);
-            if (meta) await this.setMetadata(job.filePath, { ...meta, optimized: true, bytes: after.size });
+            if (meta) {
+              const { verifiedContract: _staleContract, ...rest } = meta;
+              await this.setMetadata(job.filePath, { ...rest, optimized: true, bytes: after.size });
+            }
             this.emit('recording:optimize', { filePath: job.filePath, state: 'done' });
           } else {
             await fs.rm(optimized, { force: true });
