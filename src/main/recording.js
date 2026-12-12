@@ -3203,7 +3203,7 @@ class RecordingManager {
         // reports the failure and keeps the in-memory buffer so the user can retry.
         await this.discardSessionTemps(session);
         throw new Error(`클립의 최근 구간을 잘라내지 못해 저장하지 않았습니다. ${error?.message || error}`
-          .slice(0, 500));
+          .slice(0, 500), { cause: error });
       }
     }
 
@@ -3777,8 +3777,9 @@ class RecordingManager {
             });
             const meta = this.metadata.get(job.filePath);
             if (meta) {
-              const { verifiedContract: _staleContract, ...rest } = meta;
-              await this.setMetadata(job.filePath, { ...rest, optimized: true, bytes: after.size });
+              const next = { ...meta, optimized: true, bytes: after.size };
+              delete next.verifiedContract;
+              await this.setMetadata(job.filePath, next);
             }
             this.emit('recording:optimize', { filePath: job.filePath, state: 'done' });
           } else {
