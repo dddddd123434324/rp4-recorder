@@ -467,6 +467,14 @@ async function contentIdentity(filePath) {
   return { size: Number(initial.size), sha256 };
 }
 
+/**
+ * The content identity already known from a file identity: set only when the file
+ * system has no stable file ID and the identity therefore carries a SHA-256.
+ */
+function contentIdentityFromFileIdentity(identity) {
+  return identity?.sha256 ? { size: identity.size, sha256: identity.sha256 } : null;
+}
+
 async function fileMatchesContentIdentity(filePath, expectedValue) {
   const expected = normalizeContentIdentity(expectedValue);
   if (!expected) return false;
@@ -1611,8 +1619,8 @@ class RecordingManager {
               expectedFrames: Number(manifest.frameCount) || undefined
             });
             stagedIdentity = await fileIdentity(finalizingPath);
-            stagedContentIdentity = await contentIdentity(finalizingPath);
-            if (!stagedIdentity || !stagedContentIdentity) {
+            stagedContentIdentity = contentIdentityFromFileIdentity(stagedIdentity);
+            if (!stagedIdentity) {
               throw new Error('무압축 최종화 파일의 정체성을 확인할 수 없습니다.');
             }
             const extension = path.extname(committedName).slice(1).toLowerCase();
@@ -1633,7 +1641,13 @@ class RecordingManager {
               };
               await writeJsonAtomic(manifestPath, journal);
               try {
-                await commitFileNoClobber(finalizingPath, target);
+                await commitFileNoClobber(finalizingPath, target, {
+                  onCopyPrepared: async (copiedContentIdentity) => {
+                    stagedContentIdentity = copiedContentIdentity;
+                    journal.stagedContentIdentity = copiedContentIdentity;
+                    await writeJsonAtomic(manifestPath, journal);
+                  }
+                });
                 committedTarget = target;
                 manifest = journal;
                 committed = true;
@@ -2361,9 +2375,11 @@ class RecordingManager {
         jobId
       });
       validated = true;
+      // A file ID (NTFS, POSIX) proves a hard-link commit without reading the file. Lossless
+      // AVIs are often tens of GB, so the SHA-256 is computed only when the commit has to
+      // fall back to a copy, and recorded in the journal before that copy starts.
       const stagedIdentity = await fileIdentity(finalizingPath);
-      const stagedContentIdentity = await contentIdentity(finalizingPath);
-      if (!stagedIdentity || !stagedContentIdentity) {
+      if (!stagedIdentity) {
         throw new Error('무압축 최종화 파일의 정체성을 확인할 수 없습니다.');
       }
       for (let attempt = 0; attempt < 500; attempt += 1) {
@@ -2375,14 +2391,25 @@ class RecordingManager {
           durationMs,
           frameCount: session.frameCount,
           stagedIdentity,
-          stagedContentIdentity
+          stagedContentIdentity: contentIdentityFromFileIdentity(stagedIdentity)
         };
         await writeJsonAtomic(session.manifestPath, journal);
         try {
           // Commit without replacing an unrelated file that may have appeared after the
           // name check. The journal still points at the staged file if the app crashes.
-          await commitFileNoClobber(finalizingPath, target);
-          if (!(await fileMatchesContentIdentity(target, stagedContentIdentity))) {
+          const commit = await commitFileNoClobber(finalizingPath, target, {
+            onCopyPrepared: async (copiedContentIdentity) => {
+              await writeJsonAtomic(session.manifestPath, {
+                ...journal,
+                stagedContentIdentity: copiedContentIdentity
+              });
+            }
+          });
+          // The copy fallback already compared the target with the staged content.
+          const verified = commit.sourceContentIdentity
+            ? true
+            : await fileMatchesIdentity(target, stagedIdentity);
+          if (!verified) {
             throw new Error('커밋된 무압축 AVI의 정체성을 확인할 수 없습니다.');
           }
           break;
