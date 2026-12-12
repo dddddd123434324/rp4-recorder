@@ -28,11 +28,45 @@
       + (session?.completedEpochs || []).reduce((total, epoch) => total + epochBytes(epoch), 0);
   }
 
-  function epochDuration(epoch, now = Date.now()) {
+  function rawEpochDuration(epoch, now = Date.now()) {
     if (!epoch?.startedAt) return 0;
     const pausedNow = epoch.pausedAt ? now - epoch.pausedAt : 0;
     return Math.max(0, (epoch.endedAt || now) - epoch.startedAt
       - (epoch.pausedAccumMs || 0) - pausedNow);
+  }
+
+  /** Recorded length that the saved clip keeps; an overlapped tail is cut at the join. */
+  function epochDuration(epoch, now = Date.now()) {
+    const full = rawEpochDuration(epoch, now);
+    const keep = Number(epoch?.keepMs);
+    return Number.isFinite(keep) ? Math.max(0, Math.min(full, keep)) : full;
+  }
+
+  /**
+   * The next epoch now starts before the previous one stops, so neighbouring epochs
+   * overlap by the stop latency. Each epoch but the last keeps only the part before the
+   * next one started; with no overlap (the fallback order) it keeps everything.
+   */
+  function markEpochOverlaps(epochs) {
+    for (let index = 0; index < epochs.length; index += 1) {
+      const epoch = epochs[index];
+      const next = epochs[index + 1];
+      delete epoch.keepMs;
+      if (!next) continue;
+      const full = rawEpochDuration(epoch);
+      const keep = Number(next.startedAt) - Number(epoch.startedAt)
+        - Math.max(0, Number(epoch.pausedAccumMs) || 0);
+      if (Number.isFinite(keep) && keep >= 0 && keep < full) epoch.keepMs = keep;
+    }
+    return epochs;
+  }
+
+  /** Per-segment cut points for the main process; null where nothing overlaps. */
+  function segmentOutpoints(epochs) {
+    const outpoints = epochs.map((epoch) => (
+      Number.isFinite(epoch?.keepMs) && epoch.keepMs >= 1 ? Math.round(epoch.keepMs) : null
+    ));
+    return outpoints.some((value) => value !== null) ? outpoints : null;
   }
 
   function activeBufferDuration(session) {
@@ -193,6 +227,7 @@
     if (!snapshot?.epochs?.length || state.clip !== session || session.stopping) return;
     session.completedEpochs = [...snapshot.epochs, ...session.completedEpochs]
       .sort((a, b) => a.startedAt - b.startedAt);
+    markEpochOverlaps([...session.completedEpochs, session.currentEpoch].filter(Boolean));
     snapshot.epochs = [];
     pruneCompletedEpochs(session);
   }
@@ -219,14 +254,38 @@
     }
   }
 
+  /**
+   * Start the next epoch while the current one still records, so no frames fall in the
+   * gap while MediaRecorder stops. If a second encoder cannot start (some drivers allow
+   * few sessions), fall back to stopping first. Returns whether the next epoch started.
+   */
+  function startOverlappingEpoch(session, current) {
+    if (!current || current.recorder?.state !== 'recording') return false;
+    if (state.clip !== session || session.stopping) return false;
+    try {
+      startEpoch(session);
+      return true;
+    } catch (error) {
+      console.warn('Overlapping clip epoch could not start; using stop-then-start.', error);
+      return false;
+    }
+  }
+
   async function rotateBuffer(session) {
     if (state.clip !== session || session.stopping) return;
     const completed = session.currentEpoch;
+    const overlapped = startOverlappingEpoch(session, completed);
     await stopEpoch(completed);
-    if (state.clip !== session || session.stopping) return;
+    if (state.clip !== session || session.stopping) {
+      // stopClipMode queues behind this rotation and stops currentEpoch itself. Only a
+      // session that was replaced without stopping needs the overlap epoch stopped here.
+      if (overlapped && !session.stopping) await stopEpoch(session.currentEpoch);
+      return;
+    }
 
     session.completedEpochs.push(completed);
-    startEpoch(session);
+    if (!overlapped) startEpoch(session);
+    markEpochOverlaps([...session.completedEpochs, session.currentEpoch].filter(Boolean));
     pruneCompletedEpochs(session);
   }
 
@@ -234,9 +293,11 @@
     // Stopping establishes an unambiguous boundary: MediaRecorder emits its final
     // dataavailable before stop, so the snapshot includes the click instant.
     const current = session.currentEpoch;
+    // The next epoch starts first so the buffer keeps recording through the stop.
+    const overlapped = startOverlappingEpoch(session, current);
     if (current) await stopEpoch(current);
     const epochs = [...session.completedEpochs, current].filter((epoch) => epoch?.initChunk);
-    if (state.clip === session && !session.stopping) {
+    if (!overlapped && state.clip === session && !session.stopping) {
       try {
         try {
           startEpoch(session);
@@ -259,6 +320,7 @@
     // caller restores these blobs on save failure.
     session.completedEpochs = [];
 
+    markEpochOverlaps(epochs);
     const targetMs = session.profile.clipDurationSeconds * 1000;
     while (epochs.length > 1
       && epochs.reduce((total, epoch) => total + epochDuration(epoch), 0) - epochDuration(epochs[0])
@@ -275,6 +337,7 @@
         startedAt: epoch.startedAt,
         endedAt: epoch.endedAt,
         pausedAccumMs: epoch.pausedAccumMs || 0,
+        ...(Number.isFinite(epoch.keepMs) ? { keepMs: epoch.keepMs } : {}),
         initChunk: epoch.initChunk,
         chunks: epoch.chunks.map((entry) => ({ ...entry })),
         mimeType: epoch.mimeType
@@ -526,6 +589,8 @@
         clip: true,
         segmentedClip: snapshot.epochs.length > 1
       };
+      const outpoints = snapshot.epochs.length > 1 ? segmentOutpoints(snapshot.epochs) : null;
+      if (outpoints) meta.segmentOutpointsMs = outpoints;
 
       clipSession = await window.rp4.startRecording(meta);
       for (let segmentIndex = 0; segmentIndex < snapshot.epochs.length; segmentIndex += 1) {

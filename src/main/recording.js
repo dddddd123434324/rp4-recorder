@@ -287,6 +287,16 @@ function normalizeRecordingMeta(value = {}) {
     const normalized = boundedNumber(source[key], min, max, { integer });
     if (normalized !== undefined) output[key] = normalized;
   }
+  // Where each clip epoch's overlapped tail is cut at the join (ms in that epoch's own
+  // timeline). null means keep the whole epoch.
+  if (Array.isArray(source.segmentOutpointsMs) && source.segmentOutpointsMs.length <= 1025) {
+    // Out-of-range values are dropped, not clamped: a clamped cut point would cut a
+    // segment somewhere the renderer never asked for.
+    const outpoints = source.segmentOutpointsMs.map((item) => (
+      Number.isInteger(item) && item >= 1 && item <= 24 * 60 * 60 * 1000 ? item : null
+    ));
+    if (outpoints.some((item) => item !== null)) output.segmentOutpointsMs = outpoints;
+  }
   for (const key of [
     'clip',
     'segmentedClip',
@@ -2964,6 +2974,10 @@ class RecordingManager {
         const sourceSegments = [...session.segmentPaths];
         const expectsAudio = Boolean(session.meta.hasSystemAudio || session.meta.hasMic);
         await ffmpeg.concatSegments(session.segmentPaths, combinedPath, {
+          outpointsMs: Array.isArray(session.meta.segmentOutpointsMs)
+            && session.meta.segmentOutpointsMs.length === session.segmentPaths.length
+            ? session.meta.segmentOutpointsMs
+            : null,
           jobId: `clip-concat:${session.baseName}`,
           totalDurationMs: Number(payload.durationMs) || Number(session.meta.durationMs) || 0,
           requireAudio: expectsAudio,

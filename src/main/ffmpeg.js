@@ -480,7 +480,17 @@ async function concatSegments(inputPaths, outputPath, options = {}) {
   }
   const listPath = `${outputPath}.concat-${crypto.randomUUID()}.txt`;
   const escapePath = (value) => String(value).replace(/'/g, "'\\''");
-  const manifest = inputPaths.map((inputPath) => `file '${escapePath(inputPath)}'`).join('\n');
+  // A segment whose tail overlaps the next one is cut at its outpoint. Cutting a tail
+  // needs no keyframe, so stream copy stays exact to the packet.
+  const outpoints = Array.isArray(options.outpointsMs) ? options.outpointsMs : [];
+  const manifest = inputPaths.map((inputPath, index) => {
+    const line = `file '${escapePath(inputPath)}'`;
+    const outpointMs = Number(outpoints[index]);
+    const last = index === inputPaths.length - 1;
+    return !last && Number.isFinite(outpointMs) && outpointMs > 0
+      ? `${line}\noutpoint ${(outpointMs / 1000).toFixed(3)}`
+      : line;
+  }).join('\n');
   await fs.writeFile(listPath, manifest, 'utf8');
   await fs.rm(outputPath, { force: true });
   try {
