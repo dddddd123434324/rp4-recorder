@@ -1989,6 +1989,8 @@ class RecordingManager {
       highestQueuedSegmentIndex: 0,
       handleClosed: false,
       bytes: 0,
+      currentFileBytes: 0,
+      ioFailed: false,
       queuedBytes: 0,
       writeChain: Promise.resolve(),
       acceptingWrites: true,
@@ -2232,13 +2234,20 @@ class RecordingManager {
     const handle = audio ? session.audioHandle : session.rawHandle;
     const task = async () => {
       if (session.failed) throw new Error(session.failed);
+      const goodBytes = audio ? session.audioBytes : session.rawBytes;
       let offset = 0;
-      while (offset < chunk.length) {
-        const { bytesWritten } = await handle.write(chunk, offset, chunk.length - offset);
-        if (!Number.isFinite(bytesWritten) || bytesWritten <= 0) {
-          throw new Error('무압축 녹화 파일 쓰기가 진행되지 않았습니다.');
+      try {
+        while (offset < chunk.length) {
+          const { bytesWritten } = await handle.write(chunk, offset, chunk.length - offset);
+          if (!Number.isFinite(bytesWritten) || bytesWritten <= 0) {
+            throw new Error('무압축 녹화 파일 쓰기가 진행되지 않았습니다.');
+          }
+          offset += bytesWritten;
         }
-        offset += bytesWritten;
+      } catch (error) {
+        // Keep the raw stream aligned to whole frames / PCM blocks for reconstruction.
+        if (offset > 0) await handle.truncate(goodBytes).catch(() => {});
+        throw error;
       }
       if (audio) session.audioBytes += chunk.length;
       else {
@@ -2619,8 +2628,12 @@ class RecordingManager {
     }
     session.queuedBytes += chunk.length;
     const writeTask = async () => {
-      if (session.failed && !terminal) throw new Error(session.failed);
+      // After a soft stop (queue limit, low disk) the file is intact, so the recorder's
+      // final chunks may still be appended. After an I/O error the file ends at the last
+      // good chunk, and anything appended past that point would be unreadable.
+      if (session.failed && (!terminal || session.ioFailed)) throw new Error(session.failed);
 
+      let chunkStartPosition = null;
       try {
         if (session.segmentedClip && segmentIndex !== session.currentSegmentIndex) {
           await this.closeSessionHandle(session);
@@ -2640,7 +2653,9 @@ class RecordingManager {
           session.handleClosed = false;
           session.currentSegmentIndex = segmentIndex;
           session.segmentPaths.push(segmentPath);
+          session.currentFileBytes = 0;
         }
+        chunkStartPosition = Number(session.currentFileBytes) || 0;
         let offset = 0;
         while (offset < chunk.length) {
           const { bytesWritten } = await session.handle.write(
@@ -2653,11 +2668,17 @@ class RecordingManager {
           }
           offset += bytesWritten;
           session.bytes += bytesWritten;
+          session.currentFileBytes = (Number(session.currentFileBytes) || 0) + bytesWritten;
           session.lastWriteAt = Date.now();
         }
       } catch (error) {
         // Surface the failure instead of continuing to produce a corrupt file.
         session.failed = `녹화 데이터를 디스크에 쓸 수 없습니다. ${error.message}`;
+        session.ioFailed = true;
+        if (chunkStartPosition != null && !session.handleClosed) {
+          // Drop a half-written chunk so the partial recording ends on a whole chunk.
+          await session.handle.truncate(chunkStartPosition).catch(() => {});
+        }
         throw new Error(session.failed, { cause: error });
       }
 
